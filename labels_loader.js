@@ -98,8 +98,12 @@
   /* ---------- state ---------- */
   RW._lblActiveGroupCode = null;
   RW._lblSelectedIds = new Set();
-  RW._lblLastProposals = null;   // the most recently computed preview, keyed by labelId
-  RW._lblUndoStack = [];         // [{ts, items:[{labelId, beforeCode, beforeDescription}]}]
+  RW._lblLastProposals = null;   // the most recently computed preview, keyed by labelId (or by
+                                  // annotationId — see RW._lblLastProposalKind)
+  RW._lblLastProposalKind = null;    // 'label' (edit text) | 'attach' (apply to annotations)
+  RW._lblLastAttachTarget = null;    // {id, code} of the label an 'attach' preview would apply
+  RW._lblUndoStack = [];         // [{kind, items}] — kind 'label': [{labelId, beforeCode,
+                                  // beforeDescription}]; kind 'attach': [{annotationId, labelId}]
   RW._lblCommitAbort = false;
   RW._lblCommitting = false;
 
@@ -123,6 +127,57 @@
     for (const [code, entries] of byCode) groups.push({ code, count: entries.length, entries });
     groups.sort((a, b) => b.count - a.count);
     return groups;
+  };
+
+  // Scans annotationState.annotations for every annotation carrying a label ref whose `code`
+  // matches. Mirrors RW._lblGroups' own defensive conventions: tolerates a missing/non-array
+  // `annotations` (returns []), and skips a ref pointing at a soft-deleted catalog entry (a
+  // deleted label's ref can still be sitting in an annotation's `labels[]` — CLAUDE.md's
+  // soft-delete convention). `labelIdFilter`, when given, is the Set of catalog-entry ids the
+  // group's own per-row checkboxes currently have checked — this narrows the annotation set to
+  // "reachable via one of THESE checked entries" for free, reusing the existing selection UI.
+  // Returns [{annotationId, annotation, viaLabelIds}] — annotation objects are the real
+  // catalog-adjacent state, read here, never mutated by this function.
+  RW._lblAnnotationsForCode = function(code, labelIdFilter){
+    const anns = (typeof annotationState !== 'undefined' && Array.isArray(annotationState.annotations))
+      ? annotationState.annotations : [];
+    const cat = (typeof annotationState !== 'undefined' && Array.isArray(annotationState.labels))
+      ? annotationState.labels : [];
+    const deletedIds = new Set(cat.filter((l) => l && l._deleted).map((l) => String(l.id)));
+    const out = [];
+    for (const a of anns){
+      if (!a || a._deleted || !Array.isArray(a.labels)) continue;
+      const viaLabelIds = [];
+      for (const ref of a.labels){
+        if (!ref || ref.code !== code) continue;
+        if (deletedIds.has(String(ref.id))) continue;
+        if (labelIdFilter && !labelIdFilter.has(ref.id)) continue;
+        viaLabelIds.push(ref.id);
+      }
+      if (viaLabelIds.length) out.push({ annotationId: a.id, annotation: a, viaLabelIds });
+    }
+    return out;
+  };
+
+  // Computes, for each annotation entry, whether `target` ({id, code}) is already among its
+  // label refs. Shaped like RW._lblComputeProposals' output ({matched, changed, before, after})
+  // so the preview machinery can treat a label-text edit and an annotation-attach the same way
+  // up to the render/apply split. `matched` is always true here — there's no "no match" concept
+  // for attach, only "already has it" (changed:false) vs "would add it" (changed:true).
+  RW._lblComputeAttachPlan = function(annEntries, target){
+    const out = [];
+    for (const e of annEntries){
+      const ids = Array.isArray(e.annotation.labels) ? e.annotation.labels.map((l) => l && l.id) : [];
+      const already = ids.some((id) => String(id) === String(target.id));
+      out.push({
+        annotationId: e.annotationId,
+        before: { hasLabel: already },
+        after: { hasLabel: true },
+        matched: true,
+        changed: !already,
+      });
+    }
+    return out;
   };
 
   // Escapes a literal string for embedding in a RegExp.
@@ -268,6 +323,25 @@
   RW.undoLastLabelBatch = async function(){
     const batch = RW._lblUndoStack.pop();
     if (!batch){ RW._commitStatus('nothing to undo'); return; }
+    if (batch.kind === 'attach'){
+      RW._lblCommitting = true;
+      RW._lblCommitAbort = false;
+      const batchId = 'undo_assign_label_' + batch.items.length + '_' + (batch.items[0] ? batch.items[0].labelId : '');
+      let done = 0;
+      for (const item of batch.items){
+        if (RW._lblCommitAbort) break;
+        RW._commitStatus('undoing ' + (done + 1) + '/' + batch.items.length);
+        const result = RW._lblDetachOne(item.annotationId, item.labelId, batchId);
+        if (result === 'ok' || result === 'not-present') done++;
+        await sleep(RW._lblSubmitDelayMs);
+      }
+      if (typeof window.session === 'object' && window.session && typeof window.session.renderAnnotations === 'function'){
+        window.session.renderAnnotations();
+      }
+      RW._commitStatus('undone ' + done + '/' + batch.items.length + '. Click the app\'s own Save to persist.');
+      RW._lblCommitting = false;
+      return;
+    }
     RW._lblCommitting = true;
     RW._lblCommitAbort = false;
     let done = 0;
@@ -279,6 +353,130 @@
     }
     RW._commitStatus('undone ' + done + '/' + batch.items.length + '. Click the app\'s own Save to persist.');
     RW._lblCommitting = false;
+  };
+
+  /* ---------- attach commit: the annotation<->label edge, via the confirmed window.session
+   * bridge — see CLAUDE.md's "annotation-label attach" investigation round.
+   *
+   * selection_popup.js's own applyLabelToAll(items, newLabelId) IS the host's real code for
+   * exactly this — but it's closure-private inside that file's IIFE (never attached to window,
+   * confirmed unreachable). Every primitive it depends on, though, IS a confirmed-reachable
+   * property of the real window.session bridge object: syncAnnLabelData, syncAnnotationData,
+   * modifiedAnnotations (a real Set), editHistory (a real EditHistory instance), and
+   * renderAnnotations. window.session.state was confirmed identical (===) to annotationState,
+   * and window.session.state.annotations/.labels are the exact same arrays — so this is not a
+   * parallel copy. RW._lblAttachOne below inlines applyLabelToAll's own single-item logic
+   * (verbatim, read via Debugger.getScriptSource) using only these confirmed globals — it is
+   * not a guess at what the host does, it's the same code, just not wrapped in the host's
+   * closure-private function. ---------- */
+
+  // One (annotation, label) edge. Returns a status string — 'ok' | 'already' | 'ann-not-found'
+  // | 'no-bridge' (window.session or one of the properties it exposes isn't there — a future
+  // host deploy could change this; never throws). `batchId` groups every entry in one attach
+  // batch under the app's own Ctrl+Z as a single undo step, matching selection_popup.js's own
+  // convention.
+  RW._lblAttachOne = function(annotationId, labelId, code, batchId){
+    if (typeof window.session !== 'object' || !window.session
+        || typeof window.session.syncAnnLabelData !== 'function'
+        || typeof window.session.syncAnnotationData !== 'function'
+        || !window.session.editHistory || typeof window.session.editHistory.push !== 'function'
+        || !(window.session.modifiedAnnotations instanceof Set)){
+      return 'no-bridge';
+    }
+    const anns = (typeof annotationState !== 'undefined' && Array.isArray(annotationState.annotations))
+      ? annotationState.annotations : [];
+    const ann = anns.find((a) => a && String(a.id) === String(annotationId));
+    if (!ann || ann._deleted) return 'ann-not-found';
+    if (!Array.isArray(ann.labels)) ann.labels = [];
+    if (ann.labels.some((l) => l && String(l.id) === String(labelId))) return 'already';
+    const before = JSON.parse(JSON.stringify(ann));
+    ann.labels.push({ id: labelId, code: code });
+    window.session.syncAnnLabelData(ann);
+    window.session.syncAnnotationData(ann);
+    window.session.editHistory.push({
+      type: 'assign_label',
+      description: 'Assign label "' + code + '" (bulk)',
+      icon: 'link',
+      targetId: ann.id,
+      before, after: JSON.parse(JSON.stringify(ann)),
+      batchId: batchId || null,
+    });
+    if (!String(ann.id).startsWith('temp_')) window.session.modifiedAnnotations.add(ann.id);
+    return 'ok';
+  };
+
+  // The exact inverse of RW._lblAttachOne — removes one (annotation, label) edge. This is what
+  // makes attach-batch undo fully symmetric and safe (unlike the label-text edit path, which has
+  // no real "detach" analogue and must resubmit prior values through the host's modal instead).
+  RW._lblDetachOne = function(annotationId, labelId, batchId){
+    if (typeof window.session !== 'object' || !window.session
+        || typeof window.session.syncAnnLabelData !== 'function'
+        || typeof window.session.syncAnnotationData !== 'function'
+        || !window.session.editHistory || typeof window.session.editHistory.push !== 'function'
+        || !(window.session.modifiedAnnotations instanceof Set)){
+      return 'no-bridge';
+    }
+    const anns = (typeof annotationState !== 'undefined' && Array.isArray(annotationState.annotations))
+      ? annotationState.annotations : [];
+    const ann = anns.find((a) => a && String(a.id) === String(annotationId));
+    if (!ann || ann._deleted) return 'ann-not-found';
+    if (!Array.isArray(ann.labels) || !ann.labels.some((l) => l && String(l.id) === String(labelId))) return 'not-present';
+    const before = JSON.parse(JSON.stringify(ann));
+    ann.labels = ann.labels.filter((l) => !l || String(l.id) !== String(labelId));
+    window.session.syncAnnLabelData(ann);
+    window.session.syncAnnotationData(ann);
+    window.session.editHistory.push({
+      type: 'assign_label',
+      description: 'Unassign label (undo bulk attach)',
+      icon: 'link',
+      targetId: ann.id,
+      before, after: JSON.parse(JSON.stringify(ann)),
+      batchId: batchId || null,
+    });
+    if (!String(ann.id).startsWith('temp_')) window.session.modifiedAnnotations.add(ann.id);
+    return 'ok';
+  };
+
+  // Batch-attaches [{annotationId, labelId, code}] — same reentrancy guard, cooperative abort,
+  // progress reporting, and Set-deduped failure accounting as RW.lblCommitBatch. Unlike that
+  // path, this never opens/flashes a host modal (the bridge mutates + syncs directly), so the
+  // inter-item RW._lblSubmitDelayMs wait isn't load-bearing here — kept anyway for a consistent
+  // progress-reporting cadence and in case a future host change makes renderAnnotations costly.
+  RW.lblAttachBatch = async function(items){
+    if (RW._lblCommitting){ RW._commitStatus('a batch is already running'); return; }
+    if (!items.length){ RW._commitStatus('nothing to apply'); return; }
+    RW._lblCommitting = true;
+    RW._lblCommitAbort = false;
+    const batchId = 'assign_label_' + (items[0] ? items[0].labelId : '') + '_' + items.length;
+    const undoItems = [];
+    let done = 0, failed = 0;
+    const failureReasons = new Set();
+    for (const item of items){
+      if (RW._lblCommitAbort) break;
+      RW._commitStatus('applying ' + (done + 1) + '/' + items.length + ' — ' + item.code);
+      const result = RW._lblAttachOne(item.annotationId, item.labelId, item.code, batchId);
+      if (result === 'ok'){
+        undoItems.push({ annotationId: item.annotationId, labelId: item.labelId });
+        done++;
+      } else if (result === 'already'){
+        done++; // already in the desired end state — not a failure, mirrors the preview's own
+                 // "unchanged" rows never being offered a checkbox in the first place
+      } else {
+        failed++;
+        failureReasons.add(result);
+      }
+      await sleep(RW._lblSubmitDelayMs);
+    }
+    if (undoItems.length) RW._lblUndoStack.push({ kind: 'attach', items: undoItems });
+    if (typeof window.session === 'object' && window.session && typeof window.session.renderAnnotations === 'function'){
+      window.session.renderAnnotations();
+    }
+    let summary = 'applied ' + done + '/' + items.length;
+    if (failed) summary += ', ' + failed + ' failed (' + Array.from(failureReasons).join(', ') + ')';
+    summary += done ? '. Click the app\'s own Save to persist.' : '.';
+    RW._commitStatus(summary);
+    RW._lblCommitting = false;
+    return { done, failed };
   };
 
   /* ---------- panel UI ---------- */
@@ -521,11 +719,39 @@
     root.appendChild(mkEl('div', { id: 'rw-lbl-detail' }));
     list.appendChild(root);
 
-    toolbar.appendChild(mkBtn('rw-lbl-refresh', 'Refresh Groups', 'Re-scan annotationState.labels for groups sharing a code', () => RW._lblRenderGroups()));
+    toolbar.appendChild(mkBtn('rw-lbl-refresh', 'Refresh Groups', 'Re-scan annotationState.labels for groups sharing a code', () => RW._lblRefreshGroups()));
     toolbar.appendChild(mkCheckboxRow('rw-lbl-show-singles', 'show single-entry groups', false, () => RW._lblRenderGroups()));
     toolbar.appendChild(mkBtn('rw-lbl-undo', 'Undo Last Batch', 'Reverts the most recent batch apply by re-submitting each label\'s prior values', () => RW.undoLastLabelBatch()));
 
     RW._lblRenderGroups();
+  };
+
+  // "Refresh Groups" needs to do more than RW._lblRenderGroups() alone: that function only
+  // rebuilds the #rw-lbl-group-list rows (code + count). It never touches an already-open
+  // group's #rw-lbl-detail — in particular the attach-mode "existing label" <select>, whose
+  // <option> list is a snapshot of annotationState.labels taken once, at the moment
+  // RW._lblOpenGroup built it. A label created via the app's own "+ New Label" AFTER a group
+  // was opened therefore never appeared in that dropdown no matter how many times Refresh
+  // Groups was clicked — a real reported bug, since attaching a just-created label is the
+  // exact workflow this add-on's attach mode exists for. Re-opening the active group rebuilds
+  // that dropdown (and everything else in the detail view) from the current catalog; the mode
+  // <select>'s value is preserved across the rebuild so a user mid-way through setting up an
+  // attach doesn't get bounced back to "Whole-field set". Per this repo's own stale-preview
+  // invariant, re-opening also invalidates any preview that existed — appropriate here since
+  // the underlying label list just changed.
+  RW._lblRefreshGroups = function(){
+    RW._lblRenderGroups();
+    if (RW._lblActiveGroupCode == null) return;
+    const modeEl = document.getElementById('rw-lbl-mode');
+    const prevMode = modeEl ? modeEl.value : null;
+    RW._lblOpenGroup(RW._lblActiveGroupCode);
+    if (prevMode){
+      const newModeEl = document.getElementById('rw-lbl-mode');
+      if (newModeEl){
+        newModeEl.value = prevMode;
+        newModeEl.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
   };
 
   // Renders the group list. Groups at/below RW._lblMinGroupSize are hidden unless the
@@ -560,6 +786,8 @@
   RW._lblInvalidatePreview = function(){
     if (!RW._lblLastProposals) return;
     RW._lblLastProposals = null;
+    RW._lblLastProposalKind = null;
+    RW._lblLastAttachTarget = null;
     const list = document.getElementById('rw-lbl-preview-list');
     if (list) clearChildren(list);
     RW._commitStatus('inputs changed — Preview again before Apply');
@@ -569,6 +797,8 @@
   RW._lblOpenGroup = function(code){
     RW._lblActiveGroupCode = code;
     RW._lblLastProposals = null;
+    RW._lblLastProposalKind = null;
+    RW._lblLastAttachTarget = null;
     const group = RW._lblGroups().find((g) => g.code === code);
     const detail = document.getElementById('rw-lbl-detail');
     if (!detail || !group) return;
@@ -614,8 +844,9 @@
   RW._lblBuildModeUI = function(group){
     const wrap = mkEl('div', { id: 'rw-lbl-mode-wrap' }, 'border:1px solid #444;padding:4px;margin:4px 0;');
     const modeSel = mkEl('select', { id: 'rw-lbl-mode' }, UI.BTN);
-    ['set', 'replace', 'template'].forEach((m) => {
-      const label = m === 'set' ? 'Whole-field set' : m === 'replace' ? 'Find & Replace' : 'Select-in-one, apply-to-all';
+    ['set', 'replace', 'template', 'attach'].forEach((m) => {
+      const label = m === 'set' ? 'Whole-field set' : m === 'replace' ? 'Find & Replace'
+        : m === 'template' ? 'Select-in-one, apply-to-all' : 'Apply another label to these annotations';
       modeSel.appendChild(mkEl('option', { value: m, innerText: label }));
     });
     wrap.appendChild(modeSel);
@@ -668,13 +899,38 @@
     templatePane.appendChild(templateReplacementInp);
     syncTemplateText();
 
+    // 'attach' pane — the other side of this feature: instead of editing the group's own text,
+    // pick a DIFFERENT existing label and add it to every annotation that carries a label from
+    // this group (per code, narrowed by whichever rows above are checked). Only an EXISTING
+    // catalog entry can be picked here — creating a brand-new label requires a human-drawn
+    // canvas bounding box even in the host app's own "+ New Label" flow (confirmed live: its
+    // create path is gated on a real mouse-drawn bbox with no headless equivalent), so there is
+    // no safe way for this add-on to create one inline. The hint text below tells the user the
+    // one-time manual step instead of silently doing nothing.
+    const attachPane = mkEl('div', { id: 'rw-lbl-pane-attach' });
+    attachPane.appendChild(mkEl('div', { innerText: 'Apply an existing label to every annotation under this code:' }, UI.LBL));
+    const attachSel = mkEl('select', { id: 'rw-lbl-attach-existing' }, UI.BTN + 'width:95%;');
+    attachSel.appendChild(mkEl('option', { value: '', innerText: '— choose a label —' }));
+    const nonDeletedCat = (typeof annotationState !== 'undefined' && Array.isArray(annotationState.labels))
+      ? annotationState.labels.filter((l) => l && !l._deleted) : [];
+    for (const l of nonDeletedCat){
+      attachSel.appendChild(mkEl('option', { value: l.id, innerText: (l.code || '(no code)') + ' — ' + truncate(l.description || '', 30) }));
+    }
+    attachSel.addEventListener('change', () => RW._lblInvalidatePreview());
+    attachPane.appendChild(attachSel);
+    attachPane.appendChild(mkEl('div', {
+      innerText: 'To apply a brand-new label instead: create it first via the app\'s own "+ New Label" (it needs a real drawn box, which this add-on can\'t do for you), then click "Refresh Groups" and pick it above.',
+    }, UI.LBL + 'margin-top:4px;'));
+
     wrap.appendChild(setPane);
     wrap.appendChild(replacePane);
     wrap.appendChild(templatePane);
+    wrap.appendChild(attachPane);
     function syncPanes(){
       setPane.style.display = modeSel.value === 'set' ? '' : 'none';
       replacePane.style.display = modeSel.value === 'replace' ? '' : 'none';
       templatePane.style.display = modeSel.value === 'template' ? '' : 'none';
+      attachPane.style.display = modeSel.value === 'attach' ? '' : 'none';
     }
     modeSel.addEventListener('change', () => { syncPanes(); RW._lblInvalidatePreview(); });
     syncPanes();
@@ -688,6 +944,7 @@
     const mode = document.getElementById('rw-lbl-mode').value;
     const selected = group.entries.filter((l) => RW._lblSelectedIds.has(l.id));
     let proposals;
+    RW._lblLastAttachTarget = null;
 
     if (mode === 'set'){
       const setCode = document.getElementById('rw-lbl-set-code-on').checked;
@@ -707,7 +964,7 @@
       });
       if (matcher.error){ RW._commitStatus(matcher.error); return; }
       proposals = RW._lblComputeProposals(selected, 'replace', { matcher, replace });
-    } else {
+    } else if (mode === 'template'){
       const templateEl = document.getElementById('rw-lbl-template-text');
       const start = templateEl.selectionStart, end = templateEl.selectionEnd;
       if (start == null || end == null || start === end){ RW._commitStatus('select a run of text in the template box first'); return; }
@@ -716,10 +973,26 @@
       const matcher = RW._lblBuildFindMatcher(findText, { caseSensitive: true, wholeWord: false, regex: false });
       if (matcher.error){ RW._commitStatus(matcher.error); return; }
       proposals = RW._lblComputeProposals(selected, 'replace', { matcher, replace });
+    } else if (mode === 'attach'){
+      const targetId = document.getElementById('rw-lbl-attach-existing').value;
+      if (!targetId){ RW._commitStatus('pick a label to apply first'); return; }
+      const cat = (typeof annotationState !== 'undefined' && Array.isArray(annotationState.labels))
+        ? annotationState.labels : [];
+      const targetLabel = cat.find((l) => l && !l._deleted && String(l.id) === String(targetId));
+      if (!targetLabel){ RW._commitStatus('selected label not found — Refresh Groups and try again'); return; }
+      const selectedLabelIds = new Set(selected.map((l) => l.id));
+      const annEntries = RW._lblAnnotationsForCode(group.code, selectedLabelIds);
+      if (!annEntries.length){ RW._commitStatus('no annotations found under this code, for the currently checked labels'); return; }
+      proposals = RW._lblComputeAttachPlan(annEntries, { id: targetLabel.id, code: targetLabel.code });
+      RW._lblLastAttachTarget = { id: targetLabel.id, code: targetLabel.code };
+    } else {
+      return; // unknown mode value — defensive, should be unreachable via the real <select>
     }
 
+    RW._lblLastProposalKind = mode === 'attach' ? 'attach' : 'label';
     RW._lblLastProposals = proposals;
-    RW._lblRenderPreview(proposals);
+    if (RW._lblLastProposalKind === 'attach') RW._lblRenderAttachPreview(proposals);
+    else RW._lblRenderPreview(proposals);
   };
 
   RW._lblRenderPreview = function(proposals){
@@ -744,9 +1017,51 @@
     }
   };
 
-  // Commits every checked, matched+changed row from the last preview.
+  // Renders an 'attach' preview — one row per candidate annotation, greyed with no checkbox
+  // when it already carries the target label (nothing to do, same convention as an unmatched
+  // row in RW._lblRenderPreview), otherwise a checked-by-default opt-out checkbox. Reuses the
+  // same #rw-lbl-preview-list container as the label-text preview — only one preview kind is
+  // ever showing at a time. Checkbox ids use a distinct rw-lbl-annapply- namespace (annotation
+  // ids), never rw-lbl-apply- (label ids), so the two proposal kinds' rows can never collide.
+  RW._lblRenderAttachPreview = function(proposals){
+    const list = document.getElementById('rw-lbl-preview-list');
+    clearChildren(list);
+    const target = RW._lblLastAttachTarget;
+    list.appendChild(mkEl('div', {
+      innerText: (target ? 'Applying: ' + target.code : '') + '  —  ' + proposals.length + ' annotation(s)',
+    }, UI.LBL));
+    for (const p of proposals){
+      const row = mkEl('div', {}, 'padding:2px 0;border-bottom:1px solid #333;');
+      if (!p.changed){
+        row.innerText = 'already has this label — annotation ' + truncate(String(p.annotationId), 12);
+        row.style.opacity = '0.5';
+      } else {
+        const cb = mkEl('input', { type: 'checkbox', id: 'rw-lbl-annapply-' + p.annotationId, checked: true });
+        row.appendChild(cb);
+        row.appendChild(document.createTextNode(' annotation ' + truncate(String(p.annotationId), 12)));
+      }
+      list.appendChild(row);
+    }
+  };
+
+  // Commits every checked, matched+changed row from the last preview. Branches on
+  // RW._lblLastProposalKind so an attach preview can never be fed to RW.lblCommitBatch (which
+  // would read p.after.description off what are actually annotation rows) and vice versa.
   RW._lblRunApply = function(){
     if (!RW._lblLastProposals){ RW._commitStatus('run Preview first'); return; }
+    if (RW._lblLastProposalKind === 'attach'){
+      const target = RW._lblLastAttachTarget;
+      if (!target){ RW._commitStatus('run Preview first'); return; }
+      const items = RW._lblLastProposals
+        .filter((p) => p.changed)
+        .filter((p) => {
+          const cb = document.getElementById('rw-lbl-annapply-' + p.annotationId);
+          return cb ? cb.checked : false;
+        })
+        .map((p) => ({ annotationId: p.annotationId, labelId: target.id, code: target.code }));
+      RW.lblAttachBatch(items);
+      return;
+    }
     const items = RW._lblLastProposals
       .filter((p) => p.matched && p.changed)
       .filter((p) => {
