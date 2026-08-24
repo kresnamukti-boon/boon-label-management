@@ -71,7 +71,11 @@ whenever that loader ran first. See `CLAUDE.md`'s "own floating window" round fo
   corner, expanded, and `__RW._lblResetPanel()` returns it there mid-session too.
 - **Refresh Groups** re-scans the label catalog and lists every code shared by 2 or more labels
   (check **show single-entry groups** to see codes with only one label too). Click a group to
-  open it.
+  open it. Each row reads `code (N labels, M descriptions)` — e.g. `D3-S5.01 (6 labels, 3
+  descriptions)` tells you at a glance that those 6 same-code entries actually carry 3 different
+  descriptions, without opening the group first; `MW1 (4 labels, 1 description)` tells you the
+  opposite, that all 4 agree. A single-entry group's row omits the description count (nothing to
+  distinguish it against).
 - Every label in the group is selected by default; use **All**/**None** or a row's own checkbox
   to narrow the selection before editing.
 - Four modes, chosen from the dropdown:
