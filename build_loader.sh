@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rebuild labels_loader.js from rw_core.js + rw_labelmgr.js after editing either source module.
+# Rebuild labels_loader.js from rw_labelmgr.js after editing it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -20,16 +20,12 @@ cat > "$OUT" <<'HEADER'
   await new Promise(r=>setTimeout(r,600)); // let the page settle
 HEADER
 
-FIRST=1
-# rw_core.js must load first — it creates window.__RW and the shared panel that
-# rw_labelmgr.js mounts into.
-for f in rw_core.js rw_labelmgr.js; do
-  if [ $FIRST -eq 0 ]; then printf ';\n' >> "$OUT"; fi
-  FIRST=0
-  echo "// ===== $f =====" >> "$OUT"
-  cat "$f" >> "$OUT"
-  printf '\n' >> "$OUT"
-done
+# Just rw_labelmgr.js now — it's fully self-contained (own window.__RW bootstrap, own
+# #rw-lbl-panel) and no longer needs a separate core/bootstrap file loaded first. See
+# CLAUDE.md's "own floating window" round for why rw_core.js was retired.
+echo "// ===== rw_labelmgr.js =====" >> "$OUT"
+cat rw_labelmgr.js >> "$OUT"
+printf '\n' >> "$OUT"
 
 cat >> "$OUT" <<'FOOTER'
   console.log('[RW] label manager ready: ' + __RW._lblGroups().length + ' groups found.');

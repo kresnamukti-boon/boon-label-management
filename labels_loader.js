@@ -10,81 +10,34 @@
   for (let i=0; i<60 && !ready(); i++) await new Promise(r=>setTimeout(r,500));
   if (!ready()){ console.warn('[RW] app not ready after 30s — try pasting again once the page renders'); return; }
   await new Promise(r=>setTimeout(r,600)); // let the page settle
-// ===== rw_core.js =====
-// RW core — NATIVE-TOOLS-ONLY BRANCH: minimal bootstrap replacing rw_install.js's
-// scaffolding. Creates window.__RW, a bare #rw-panel/#rw-list for rw_cmdline.js
-// to mount into, and RW._commitStatus. No region/mask/annotation machinery —
-// see CLAUDE.md's "A dedicated branch" section for why this branch exists.
-//
-// Load after rw_panelux.js, before rw_cmdline.js.
-(function(){
-  if (window.__RW && window.__RW.vcore) return 'RW core already installed';
-
-  const RW = window.__RW = window.__RW || {};
-  RW.vcore = true;
-  RW.enabled = (window.__RWgate ? window.__RWgate.enabled : true);
-
-  // Reuse #rw-panel if the workbench's rw_install.js already built one — this
-  // is meant as a minimal FALLBACK bootstrap for when the real workbench isn't
-  // present, not a competitor to it. First-loaded owns the panel's mount/style.
-  let panel = document.getElementById('rw-panel');
-  if (!panel){
-    panel = document.createElement('div');
-    panel.id = 'rw-panel';
-    // Fixed bottom-center overlay pinned to the canvas viewport (positioned by
-    // rw_cmdline.js's RW._cmdRepositionOverlay, which also stays pinned on
-    // resize). Appended to document.body, not the side rail, so it neither
-    // scrolls nor pans with the drawing. z-index is set one below the 32-bit
-    // signed max so no app-owned element (the annotation canvas wrapper, the
-    // right rail, toolbars, modals) can stack above it — a plain high-but-finite
-    // value like 99990 was occluded on a real job once the panel left the
-    // rail and became a sibling of the app's own content. The one thing that
-    // DOES deliberately stack above the panel is rw_cmdline.js's own
-    // #rw-cmd-menu autocomplete dropdown, at the true max (2147483647) — it
-    // used to render behind the panel and get clipped by the header strip.
-    panel.style.cssText = 'position:fixed;z-index:2147483646;background:#222;border:1px solid #666;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.5);padding:8px;font-size:12px;color:#eee;';
-    panel.innerHTML = '<div id="rw-list"></div>'; // title bar + killswitch added by rw_panelux.js's retrofit()
-    document.body.appendChild(panel);
-    // Only the tool that actually built the fixed overlay owns its
-    // positioning — RW._cmdRepositionOverlay/the drag handlers check this
-    // before writing style.left/top/bottom, so they no-op instead of
-    // dislocating a panel some other tool mounted differently (e.g. embedded
-    // in #right-rail-content with position:relative).
-    RW._cmdOwnsPanelPosition = true;
-  }
-
-  RW._commitStatus = function(msg){
-    const el = document.getElementById('rw-commit-status');
-    if (el) el.innerText = msg;
-    console.log('[RW]', msg);
-  };
-  if (panel && !document.getElementById('rw-commit-status')){
-    const s = document.createElement('div');
-    s.id = 'rw-commit-status';
-    s.style.cssText = 'font-size:11px;opacity:0.8;margin-bottom:4px;min-height:14px;';
-    panel.insertBefore(s, document.getElementById('rw-list'));
-  }
-
-  return 'RW core up: minimal panel scaffolding installed';
-})()
-
-;
 // ===== rw_labelmgr.js =====
 /* Boon Label Management — batch-edit label descriptions grouped by shared code.
- * Usage: F12 -> Console -> paste this entire block (after rw_core.js) -> Enter.
+ * Usage: F12 -> Console -> paste this entire block -> Enter. Fully standalone — no other
+ * RW-family loader (boon-command-line's console_loader.js, boon-ocr's ocr_loader.js) needs to
+ * be pasted first, and none of them needs to run after this one either. This tool mounts its
+ * OWN floating window (#rw-lbl-panel), never the shared #rw-panel some other RW tool may also
+ * build — see "own floating window" below for why.
  * Groups annotationState.labels by code and lets a whole group be batch-edited: a whole-field
  * overwrite, a find & replace across the group, or a substring selected in one label's
  * description applied to every other label in the group containing it. Nothing persists
  * server-side until you click the app's own Save. Paste again after each page navigation.
  * Full design history + the live investigation this is built against: CLAUDE.md. */
 (function(){
-  const RW = window.__RW;
-  if (!RW || !RW.vcore) return 'need rw_core.js first';
-  // Install flag lives on its own global, not on __RW: a base workbench loader
+  // Install flag lives on its own global, not on a property of __RW: a base workbench loader
   // (boon-tagger-mask's rw_install.js) replaces window.__RW wholesale, which would wipe a
-  // vlabels marker and let a re-paste register a second set of panel/state.
+  // vlabels marker and let a re-paste register a second set of panel/state. Mirrors boon-ocr's
+  // own rw_ocr.js, which uses the identical pattern for the identical reason.
   if (window.__RWlabelsInstalled) return 'label manager already installed';
   window.__RWlabelsInstalled = true;
+  // Soft-shared namespace, not a hard dependency: this add-on used to require rw_core.js to
+  // have already built a shared #rw-panel/#rw-list (`if (!RW || !RW.vcore) return 'need
+  // rw_core.js first'`), which is exactly why it used to visually attach itself underneath
+  // boon-command-line's own panel whenever that loader ran first — both tools were mounting
+  // into the one shared #rw-list. Every property this file writes onto window.__RW below is
+  // uniquely prefixed (`_lbl…`/`vlabels`), so sharing the object name costs nothing and keeps
+  // one namespace a console user can inspect across every installed RW tool — but nothing here
+  // ever reads a property another tool wrote, and nothing here mounts into another tool's DOM.
+  const RW = window.__RW = window.__RW || {};
   RW.vlabels = true;
 
   /* ---------- config ---------- */
@@ -284,8 +237,8 @@
   // diff — see RW._lblComputeProposals). Snapshots prior values for undo before touching
   // anything. Sequential, not parallel — each commit opens/closes the one shared host modal.
   RW.lblCommitBatch = async function(items){
-    if (RW._lblCommitting){ RW._commitStatus('a batch is already running'); return; }
-    if (!items.length){ RW._commitStatus('nothing to apply'); return; }
+    if (RW._lblCommitting){ RW._lblCommitStatus('a batch is already running'); return; }
+    if (!items.length){ RW._lblCommitStatus('nothing to apply'); return; }
     RW._lblCommitting = true;
     RW._lblCommitAbort = false;
     const cat = annotationState.labels;
@@ -297,7 +250,7 @@
       const before = cat.find((l) => l.id === item.labelId);
       const beforeCode = before ? before.code : null;
       const beforeDescription = before ? before.description : null;
-      RW._commitStatus('applying ' + (done + 1) + '/' + items.length + ' — ' + item.code);
+      RW._lblCommitStatus('applying ' + (done + 1) + '/' + items.length + ' — ' + item.code);
       const result = await RW._lblCommitOne(item.labelId, item.code, item.description);
       if (result === 'ok'){
         undoItems.push({ labelId: item.labelId, beforeCode, beforeDescription });
@@ -312,7 +265,7 @@
     if (failed) summary += ', ' + failed + ' failed (' + Array.from(failureReasons).join(', ') + ')';
     if (failureReasons.has('no-modal-dom')) summary += ' — open any label once via the app\'s own "New Label" or an existing pin first, then retry';
     summary += done ? '. Click the app\'s own Save to persist.' : '.';
-    RW._commitStatus(summary);
+    RW._lblCommitStatus(summary);
     RW._lblCommitting = false;
     return { done, failed };
   };
@@ -322,7 +275,7 @@
   // distinct from the app's own Ctrl+Z.
   RW.undoLastLabelBatch = async function(){
     const batch = RW._lblUndoStack.pop();
-    if (!batch){ RW._commitStatus('nothing to undo'); return; }
+    if (!batch){ RW._lblCommitStatus('nothing to undo'); return; }
     if (batch.kind === 'attach'){
       RW._lblCommitting = true;
       RW._lblCommitAbort = false;
@@ -330,7 +283,7 @@
       let done = 0;
       for (const item of batch.items){
         if (RW._lblCommitAbort) break;
-        RW._commitStatus('undoing ' + (done + 1) + '/' + batch.items.length);
+        RW._lblCommitStatus('undoing ' + (done + 1) + '/' + batch.items.length);
         const result = RW._lblDetachOne(item.annotationId, item.labelId, batchId);
         if (result === 'ok' || result === 'not-present') done++;
         await sleep(RW._lblSubmitDelayMs);
@@ -338,7 +291,7 @@
       if (typeof window.session === 'object' && window.session && typeof window.session.renderAnnotations === 'function'){
         window.session.renderAnnotations();
       }
-      RW._commitStatus('undone ' + done + '/' + batch.items.length + '. Click the app\'s own Save to persist.');
+      RW._lblCommitStatus('undone ' + done + '/' + batch.items.length + '. Click the app\'s own Save to persist.');
       RW._lblCommitting = false;
       return;
     }
@@ -347,11 +300,11 @@
     let done = 0;
     for (const item of batch.items){
       if (RW._lblCommitAbort) break;
-      RW._commitStatus('undoing ' + (done + 1) + '/' + batch.items.length);
+      RW._lblCommitStatus('undoing ' + (done + 1) + '/' + batch.items.length);
       const result = await RW._lblCommitOne(item.labelId, item.beforeCode, item.beforeDescription);
       if (result === 'ok') done++;
     }
-    RW._commitStatus('undone ' + done + '/' + batch.items.length + '. Click the app\'s own Save to persist.');
+    RW._lblCommitStatus('undone ' + done + '/' + batch.items.length + '. Click the app\'s own Save to persist.');
     RW._lblCommitting = false;
   };
 
@@ -443,8 +396,8 @@
   // inter-item RW._lblSubmitDelayMs wait isn't load-bearing here — kept anyway for a consistent
   // progress-reporting cadence and in case a future host change makes renderAnnotations costly.
   RW.lblAttachBatch = async function(items){
-    if (RW._lblCommitting){ RW._commitStatus('a batch is already running'); return; }
-    if (!items.length){ RW._commitStatus('nothing to apply'); return; }
+    if (RW._lblCommitting){ RW._lblCommitStatus('a batch is already running'); return; }
+    if (!items.length){ RW._lblCommitStatus('nothing to apply'); return; }
     RW._lblCommitting = true;
     RW._lblCommitAbort = false;
     const batchId = 'assign_label_' + (items[0] ? items[0].labelId : '') + '_' + items.length;
@@ -453,7 +406,7 @@
     const failureReasons = new Set();
     for (const item of items){
       if (RW._lblCommitAbort) break;
-      RW._commitStatus('applying ' + (done + 1) + '/' + items.length + ' — ' + item.code);
+      RW._lblCommitStatus('applying ' + (done + 1) + '/' + items.length + ' — ' + item.code);
       const result = RW._lblAttachOne(item.annotationId, item.labelId, item.code, batchId);
       if (result === 'ok'){
         undoItems.push({ annotationId: item.annotationId, labelId: item.labelId });
@@ -474,7 +427,7 @@
     let summary = 'applied ' + done + '/' + items.length;
     if (failed) summary += ', ' + failed + ' failed (' + Array.from(failureReasons).join(', ') + ')';
     summary += done ? '. Click the app\'s own Save to persist.' : '.';
-    RW._commitStatus(summary);
+    RW._lblCommitStatus(summary);
     RW._lblCommitting = false;
     return { done, failed };
   };
@@ -523,29 +476,38 @@
     return row;
   }
 
-  // rw_core.js's own panel is `position:fixed` with no top/left/right/bottom — real
-  // positioning is meant to come from boon-command-line's rw_cmdline.js
-  // (RW._cmdRepositionOverlay), a module this repo deliberately doesn't vendor. Without an
-  // explicit offset the browser falls back to the element's "static position" — confirmed
-  // live to land fully off-screen (top: 935px on a 935px-tall viewport). Give it a fixed,
-  // visible default, but only if nothing has already positioned it (another tool's own
-  // repositioning logic, if one happens to be loaded alongside this, owns it instead).
-  function ensurePanelPositioned(){
-    const panel = document.getElementById('rw-panel');
-    if (!panel) return;
-    if (panel.style.top || panel.style.right || panel.style.left || panel.style.bottom) return;
+  // Own floating window, never the shared #rw-panel. This add-on used to reuse a shared
+  // #rw-panel/#rw-list that boon-command-line's own rw_core.js also builds/owns — reusing it
+  // is exactly why, whenever boon-command-line's loader ran first, this add-on's whole UI
+  // visually attached itself as a row underneath boon-command-line's own command bar, inside
+  // the one shared box. #rw-lbl-panel is a completely separate DOM subtree with its own unique
+  // ids throughout (every id in this file is `rw-lbl-…`), so it cannot collide with — or be
+  // nested under — boon-command-line's `#rw-panel`/`#rw-cmd-row`/`#rw-collapse` or boon-ocr's
+  // per-field controls, in any load order, whether those tools are present at all, and whether
+  // they're pasted before or after this one.
+  function ensurePanel(){
+    let panel = document.getElementById('rw-lbl-panel');
+    if (panel) return panel;
+    // top/right set as individual style properties, not folded into the cssText string below —
+    // matches this file's own established convention (see the old ensurePanelPositioned this
+    // replaced) so the position is readable back via panel.style.top/.right the same way both
+    // a real browser and this repo's synthetic DOM stub behave (the stub's style object doesn't
+    // parse a cssText string into individual properties the way a real CSSStyleDeclaration does).
+    panel = mkEl('div', { id: 'rw-lbl-panel' },
+      'position:fixed;z-index:2147483646;background:#222;border:1px solid #666;'
+      + 'border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,0.5);padding:8px;font-size:12px;color:#eee;'
+      + 'max-width:340px;max-height:80vh;overflow-y:auto;');
     panel.style.top = '12px';
     panel.style.right = '12px';
-    panel.style.maxWidth = '340px';
-    panel.style.maxHeight = '80vh';
-    panel.style.overflowY = 'auto';
+    document.body.appendChild(panel);
+    return panel;
   }
 
   // Injects one <style> covering every field this panel builds. The host page's own Tailwind
   // preflight sets `color: inherit` on form controls, so an <input>/<textarea>/<select> here
-  // inherits #rw-panel's light `color:#eee` (rw_core.js) for its TEXT while keeping the
-  // browser's default WHITE field background — white text would be the usual problem on a dark
-  // host, but here it's the opposite: light text on a still-white field is what went invisible.
+  // inherits #rw-lbl-panel's light `color:#eee` for its TEXT while keeping the browser's
+  // default WHITE field background — white text would be the usual problem on a dark host, but
+  // here it's the opposite: light text on a still-white field is what went invisible.
   // A stylesheet (not per-element cssText) reaches ::placeholder and <option>, which inline
   // styles can't, and covers every field site this panel has (RW._lblBuildModeUI, RW._lblOpenGroup)
   // plus anything added later, in one place.
@@ -553,31 +515,48 @@
     if (document.getElementById('rw-lbl-style')) return;
     const style = mkEl('style', { id: 'rw-lbl-style' });
     style.textContent = [
-      '#rw-panel input:not([type="checkbox"]):not([type="radio"]), #rw-panel textarea, #rw-panel select {',
+      '#rw-lbl-panel input:not([type="checkbox"]):not([type="radio"]), #rw-lbl-panel textarea, #rw-lbl-panel select {',
       '  background:#000; color:#eee; border:1px solid #666; border-radius:3px; padding:1px 3px;',
       '}',
-      '#rw-panel select option { background:#000; color:#eee; }',
-      '#rw-panel input::placeholder, #rw-panel textarea::placeholder { color:#888; }',
+      '#rw-lbl-panel select option { background:#000; color:#eee; }',
+      '#rw-lbl-panel input::placeholder, #rw-lbl-panel textarea::placeholder { color:#888; }',
       // Checkboxes are excluded from the black-background rule above on purpose: Chrome paints
       // the box itself from background-color, so a black box would read as permanently checked.
       // accent-color is the correct knob for a legible box+checkmark on a dark panel.
-      '#rw-panel input[type="checkbox"] { accent-color:#4a9eff; }',
+      '#rw-lbl-panel input[type="checkbox"] { accent-color:#4a9eff; }',
     ].join('\n');
     (document.head || document.documentElement).appendChild(style);
   }
 
-  /* ---------- draggable panel ---------- */
-  // Ports boon-command-line's own draggable-#rw-panel design (its rw_cmdline.js, round 13) —
-  // this repo deliberately doesn't vendor that module, so without this the panel stays pinned
-  // wherever ensurePanelPositioned() put it for the whole session, with no way to move it off
-  // whatever it's covering. Same pointer-event lifecycle: document-level capture-phase
-  // pointermove/up/cancel listeners added per drag and really removed on teardown, several
-  // independent teardown paths so a drag can never get stuck "active", and the panel's rect
-  // resolved once per drag, never mid-drag.
+  // Writes into this panel's own status line (#rw-lbl-status) plus a console.log — deliberately
+  // its own function under its own name, never a shared `RW._commitStatus`. boon-command-line's
+  // own rw_core.js ALSO defines a plain `RW._commitStatus` (writing into ITS panel's
+  // #rw-commit-status); if this file wrote the same property name, whichever tool's loader ran
+  // LAST would silently clobber the other's status hookup, and status text could end up in the
+  // wrong tool's window regardless. Uniquely-named, it can't collide by construction.
+  RW._lblCommitStatus = function(msg){
+    const el = document.getElementById('rw-lbl-status');
+    if (el) el.innerText = msg;
+    console.log('[RW]', msg);
+  };
+
+  /* ---------- draggable, collapsible panel ---------- */
+  // Ports boon-command-line's own draggable-panel design (its rw_cmdline.js, round 13) onto
+  // this add-on's own #rw-lbl-panel instead of the shared one — this repo deliberately doesn't
+  // vendor that module, so without this the panel stays wherever ensurePanel() put it for the
+  // whole session, with no way to move it off whatever it's covering. Same pointer-event
+  // lifecycle: document-level capture-phase pointermove/up/cancel listeners added per drag and
+  // really removed on teardown, several independent teardown paths so a drag can never get
+  // stuck "active", and the panel's rect resolved once per drag, never mid-drag. The two
+  // ownership guards the shared-panel version needed (`RW._cmdOwnsPanelPosition`,
+  // `document.getElementById('rw-collapse')`) are gone — they existed only to defer to whichever
+  // *other* tool owned the shared panel, and there is no other tool that can ever own this one.
   RW._lblPanelDrag = true;        // subordinate disable flag
   RW._lblPanelThreshold = 3;      // px (Manhattan) before a press counts as a real drag, not a click
-  RW._lblPanelUserMoved = false;  // once true, ensurePanelPositioned's own "already positioned"
-                                   // guard (it checks style.left/top/right/bottom) stops re-pinning
+  RW._lblPanelUserMoved = false;  // once true, a reset is needed to go back to the top-right default
+  RW._lblPanelExpanded = true;    // collapse state — in-memory only, matches this family's own
+                                   // no-persistence-across-reloads convention (a fresh paste
+                                   // always starts expanded, same as it always starts top-right)
 
   const dragState = { active: false, dragging: false, startX: 0, startY: 0, rect: null };
 
@@ -591,7 +570,7 @@
   // position back on-screen (a resize after the user moved the panel). A no-op before any drag
   // has happened — the default top-right anchor is already viewport-relative and needs no clamp.
   RW._lblClampPanel = function(){
-    const panel = document.getElementById('rw-panel');
+    const panel = document.getElementById('rw-lbl-panel');
     if (!panel || !RW._lblPanelUserMoved) return;
     const r = panel.getBoundingClientRect();
     const c = clampBox(r.left, r.top, r.width, r.height);
@@ -600,14 +579,27 @@
   };
 
   // The only way back to the default top-right layout, since this project persists nothing
-  // across pages/reloads — a fresh paste already re-pins on its own; this is for resetting
+  // across pages/reloads — a fresh paste already starts there on its own; this is for resetting
   // mid-session.
   RW._lblResetPanel = function(){
     RW._lblPanelUserMoved = false;
-    const panel = document.getElementById('rw-panel');
+    const panel = document.getElementById('rw-lbl-panel');
     if (!panel) return;
-    panel.style.left = ''; panel.style.top = ''; panel.style.right = ''; panel.style.bottom = '';
-    ensurePanelPositioned();
+    panel.style.left = ''; panel.style.bottom = '';
+    panel.style.top = '12px'; panel.style.right = '12px';
+  };
+
+  // Toggles the body between shown/hidden, swaps the caret glyph/title, and keeps
+  // RW._lblPanelExpanded as the one source of truth other code can read.
+  RW._lblSetPanelExpanded = function(on){
+    RW._lblPanelExpanded = !!on;
+    const body = document.getElementById('rw-lbl-body');
+    const caret = document.getElementById('rw-lbl-collapse');
+    if (body) body.style.display = RW._lblPanelExpanded ? '' : 'none';
+    if (caret){
+      caret.innerHTML = RW._lblPanelExpanded ? '&#9660;' : '&#9654;';
+      caret.title = RW._lblPanelExpanded ? 'Collapse Label Manager' : 'Expand Label Manager';
+    }
   };
 
   function panelOnPointerMove(e){
@@ -615,7 +607,7 @@
     if (typeof e.buttons === 'number' && (e.buttons & 1) === 0){ panelOnPointerEnd(); return; }
     const dx = e.clientX - dragState.startX;
     const dy = e.clientY - dragState.startY;
-    const panel = document.getElementById('rw-panel');
+    const panel = document.getElementById('rw-lbl-panel');
     if (!dragState.dragging){
       if (Math.abs(dx) + Math.abs(dy) <= RW._lblPanelThreshold) return;
       dragState.dragging = true;
@@ -658,11 +650,8 @@
 
   function panelOnPointerDown(e){
     if (!RW._lblPanelDrag) return;
-    // Same ownership check RW._cmdRepositionOverlay/boon-command-line's own drag use — never
-    // move a panel some other tool mounted/positions differently.
-    if (!RW._cmdOwnsPanelPosition) return;
     if (e.button !== 0) return; // left button only
-    const panel = document.getElementById('rw-panel');
+    const panel = document.getElementById('rw-lbl-panel');
     if (!panel) return;
     const header = document.getElementById('rw-lbl-header');
     if (!header) return;
@@ -684,40 +673,50 @@
     panelAddListeners();
   }
 
-  // Inserted as #rw-panel's first child (before #rw-commit-status) — a grab strip. Deliberately
-  // has no click handler at all (unlike boon-command-line's own header, which also toggles
-  // collapse on click and so needs to swallow one post-drag click) — nothing to suppress here.
-  // position:sticky matters because ensurePanelPositioned() gives the panel its own
-  // overflow-y:auto — without it, this strip would scroll out of reach on a page with many
-  // groups.
-  function ensurePanelHeader(){
+  // #rw-lbl-panel's first child — a grab strip carrying the collapse caret and a title. The
+  // caret has its own click handler (toggle collapse); the header itself only arms a
+  // potential drag on pointerdown, so a plain click on the caret and a real drag on the rest
+  // of the strip coexist without any extra event suppression (mirrors how boon-command-line's
+  // own header handles a click-to-collapse caret sitting inside its own drag handle).
+  // position:sticky matters because #rw-lbl-panel has its own overflow-y:auto — without it,
+  // this strip would scroll out of reach on a page with many groups.
+  function ensurePanelHeader(panel){
     if (document.getElementById('rw-lbl-header')) return;
-    if (!RW._cmdOwnsPanelPosition) return;
-    if (document.getElementById('rw-collapse')) return; // rw_panelux.js's own header already owns this panel
-    const panel = document.getElementById('rw-panel');
-    if (!panel) return;
-    const header = mkEl('div', { id: 'rw-lbl-header', innerText: 'Label Manager' },
-      'cursor:move;user-select:none;font-weight:bold;font-size:12px;padding:2px 4px;margin:-8px -8px 6px;border-bottom:1px solid #444;position:sticky;top:0;background:#222;');
+    const header = mkEl('div', { id: 'rw-lbl-header' },
+      'cursor:move;user-select:none;font-weight:bold;font-size:12px;padding:2px 4px;margin:-8px -8px 6px;'
+      + 'border-bottom:1px solid #444;position:sticky;top:0;background:#222;display:flex;align-items:center;gap:6px;');
+    const caret = mkEl('span', { id: 'rw-lbl-collapse', innerHTML: '&#9660;', title: 'Collapse Label Manager' },
+      'font-size:11px;cursor:pointer;flex:none;');
+    // No stopPropagation needed: unlike boon-command-line's own header, #rw-lbl-header has no
+    // click handler of its own for this to shadow — only pointerdown (to arm a potential drag)
+    // and this caret's own click (to toggle collapse) are ever listened for.
+    caret.addEventListener('click', () => RW._lblSetPanelExpanded(!RW._lblPanelExpanded));
+    header.appendChild(caret);
+    header.appendChild(document.createTextNode('Label Manager'));
     panel.insertBefore(header, panel.firstChild);
     panel.addEventListener('pointerdown', panelOnPointerDown, true);
     if (window.addEventListener) window.addEventListener('blur', panelOnWindowBlur);
     if (window.addEventListener) window.addEventListener('resize', RW._lblClampPanel);
   }
 
-  // Builds the whole panel section once, idempotently, into #rw-list.
+  // Builds the whole panel once, idempotently: own window, own header/collapse, own status
+  // line, then the existing toolbar/group-list/detail into #rw-lbl-body.
   RW._lblBuildPanel = function(){
-    ensurePanelPositioned();
+    const panel = ensurePanel();
     ensurePanelStyle();
-    ensurePanelHeader();
+    ensurePanelHeader(panel);
     if (document.getElementById('rw-lbl-root')) return;
-    const list = document.getElementById('rw-list');
-    if (!list) return;
-    const root = mkEl('div', { id: 'rw-lbl-root' }, 'border-top:1px solid #444;margin-top:6px;padding-top:6px;');
+    const status = mkEl('div', { id: 'rw-lbl-status' }, 'font-size:11px;opacity:0.8;margin-bottom:4px;min-height:14px;');
+    const body = mkEl('div', { id: 'rw-lbl-body' });
+    body.appendChild(status);
+    panel.appendChild(body);
+
+    const root = mkEl('div', { id: 'rw-lbl-root' });
     const toolbar = mkEl('div', { id: 'rw-lbl-toolbar' });
     root.appendChild(toolbar);
     root.appendChild(mkEl('div', { id: 'rw-lbl-group-list' }, 'max-height:120px;overflow-y:auto;margin:4px 0;'));
     root.appendChild(mkEl('div', { id: 'rw-lbl-detail' }));
-    list.appendChild(root);
+    body.appendChild(root);
 
     toolbar.appendChild(mkBtn('rw-lbl-refresh', 'Refresh Groups', 'Re-scan annotationState.labels for groups sharing a code', () => RW._lblRefreshGroups()));
     toolbar.appendChild(mkCheckboxRow('rw-lbl-show-singles', 'show single-entry groups', false, () => RW._lblRenderGroups()));
@@ -790,7 +789,7 @@
     RW._lblLastAttachTarget = null;
     const list = document.getElementById('rw-lbl-preview-list');
     if (list) clearChildren(list);
-    RW._commitStatus('inputs changed — Preview again before Apply');
+    RW._lblCommitStatus('inputs changed — Preview again before Apply');
   };
 
   // Opens a group's detail view: per-entry checkboxes, mode selector, preview/apply.
@@ -949,7 +948,7 @@
     if (mode === 'set'){
       const setCode = document.getElementById('rw-lbl-set-code-on').checked;
       const setDescription = document.getElementById('rw-lbl-set-desc-on').checked;
-      if (!setCode && !setDescription){ RW._commitStatus('check "Set code" and/or "Set description" first'); return; }
+      if (!setCode && !setDescription){ RW._lblCommitStatus('check "Set code" and/or "Set description" first'); return; }
       proposals = RW._lblComputeProposals(selected, 'set', {
         setCode, newCode: document.getElementById('rw-lbl-set-code').value,
         setDescription, newDescription: document.getElementById('rw-lbl-set-desc').value,
@@ -962,27 +961,27 @@
         wholeWord: document.getElementById('rw-lbl-opt-word').checked,
         regex: document.getElementById('rw-lbl-opt-regex').checked,
       });
-      if (matcher.error){ RW._commitStatus(matcher.error); return; }
+      if (matcher.error){ RW._lblCommitStatus(matcher.error); return; }
       proposals = RW._lblComputeProposals(selected, 'replace', { matcher, replace });
     } else if (mode === 'template'){
       const templateEl = document.getElementById('rw-lbl-template-text');
       const start = templateEl.selectionStart, end = templateEl.selectionEnd;
-      if (start == null || end == null || start === end){ RW._commitStatus('select a run of text in the template box first'); return; }
+      if (start == null || end == null || start === end){ RW._lblCommitStatus('select a run of text in the template box first'); return; }
       const findText = templateEl.value.slice(start, end);
       const replace = document.getElementById('rw-lbl-template-replacement').value;
       const matcher = RW._lblBuildFindMatcher(findText, { caseSensitive: true, wholeWord: false, regex: false });
-      if (matcher.error){ RW._commitStatus(matcher.error); return; }
+      if (matcher.error){ RW._lblCommitStatus(matcher.error); return; }
       proposals = RW._lblComputeProposals(selected, 'replace', { matcher, replace });
     } else if (mode === 'attach'){
       const targetId = document.getElementById('rw-lbl-attach-existing').value;
-      if (!targetId){ RW._commitStatus('pick a label to apply first'); return; }
+      if (!targetId){ RW._lblCommitStatus('pick a label to apply first'); return; }
       const cat = (typeof annotationState !== 'undefined' && Array.isArray(annotationState.labels))
         ? annotationState.labels : [];
       const targetLabel = cat.find((l) => l && !l._deleted && String(l.id) === String(targetId));
-      if (!targetLabel){ RW._commitStatus('selected label not found — Refresh Groups and try again'); return; }
+      if (!targetLabel){ RW._lblCommitStatus('selected label not found — Refresh Groups and try again'); return; }
       const selectedLabelIds = new Set(selected.map((l) => l.id));
       const annEntries = RW._lblAnnotationsForCode(group.code, selectedLabelIds);
-      if (!annEntries.length){ RW._commitStatus('no annotations found under this code, for the currently checked labels'); return; }
+      if (!annEntries.length){ RW._lblCommitStatus('no annotations found under this code, for the currently checked labels'); return; }
       proposals = RW._lblComputeAttachPlan(annEntries, { id: targetLabel.id, code: targetLabel.code });
       RW._lblLastAttachTarget = { id: targetLabel.id, code: targetLabel.code };
     } else {
@@ -1048,10 +1047,10 @@
   // RW._lblLastProposalKind so an attach preview can never be fed to RW.lblCommitBatch (which
   // would read p.after.description off what are actually annotation rows) and vice versa.
   RW._lblRunApply = function(){
-    if (!RW._lblLastProposals){ RW._commitStatus('run Preview first'); return; }
+    if (!RW._lblLastProposals){ RW._lblCommitStatus('run Preview first'); return; }
     if (RW._lblLastProposalKind === 'attach'){
       const target = RW._lblLastAttachTarget;
-      if (!target){ RW._commitStatus('run Preview first'); return; }
+      if (!target){ RW._lblCommitStatus('run Preview first'); return; }
       const items = RW._lblLastProposals
         .filter((p) => p.changed)
         .filter((p) => {
