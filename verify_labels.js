@@ -26,7 +26,9 @@ function makeStubWindow(){
     let _id = '';
     const el = {
       tagName: String(tag).toUpperCase(),
+      nodeType: 1,          // matches real DOM — the panel drag's ancestor walk checks this
       _children: [],
+      _parent: null,
       _listeners: {},
       style: { cssText: '' },
       value: '',
@@ -40,6 +42,8 @@ function makeStubWindow(){
       get id(){ return _id; },
       set id(v){ unregisterId(this); _id = v; registerId(this); },
       get firstChild(){ return this._children.length ? this._children[0] : null; },
+      get parentElement(){ return this._parent || null; },
+      setPointerCapture(){}, releasePointerCapture(){},
       appendChild(child){ this._children.push(child); child._parent = this; registerId(child); return child; },
       insertBefore(child, ref){
         const idx = this._children.indexOf(ref);
@@ -92,14 +96,48 @@ function makeStubWindow(){
   }
 
   const body = createElement('body');
+  const head = createElement('head');
+  const docListeners = {};
   const documentStub = {
     body,
+    head,
     createElement,
     createTextNode(text){ return { tagName: null, textContent: text, nodeValue: text }; },
     getElementById(id){ return registry.get(id) || null; },
+    // Document-level listeners — the panel drag's own pointermove/up/cancel live here, exactly
+    // as rw_labelmgr.js registers them (document.addEventListener(..., true)); this stub ignores
+    // the capture flag, same as every element's own addEventListener above.
+    addEventListener(type, fn){ (docListeners[type] = docListeners[type] || []).push(fn); },
+    removeEventListener(type, fn){
+      const arr = docListeners[type]; if (!arr) return;
+      const i = arr.indexOf(fn); if (i !== -1) arr.splice(i, 1);
+    },
+    _fire(type, props){
+      const evt = Object.assign({ type, target: documentStub }, props || {});
+      (docListeners[type] || []).slice().forEach((fn) => fn(evt));
+      return evt;
+    },
   };
 
-  return { win: { document: documentStub }, doc: documentStub, byId: (id) => registry.get(id) || null };
+  const winListeners = {};
+  const win = {
+    document: documentStub,
+    innerWidth: 1200,
+    innerHeight: 800,
+    // window-level listeners — 'blur' (drag teardown) and 'resize' (RW._lblClampPanel).
+    addEventListener(type, fn){ (winListeners[type] = winListeners[type] || []).push(fn); },
+    removeEventListener(type, fn){
+      const arr = winListeners[type]; if (!arr) return;
+      const i = arr.indexOf(fn); if (i !== -1) arr.splice(i, 1);
+    },
+    _fire(type, props){
+      const evt = Object.assign({ type }, props || {});
+      (winListeners[type] || []).slice().forEach((fn) => fn(evt));
+      return evt;
+    },
+  };
+
+  return { win, doc: documentStub, byId: (id) => registry.get(id) || null };
 }
 
 function loadModule(win, extraGlobals){
@@ -127,7 +165,10 @@ function seedCore(win){
   list.id = 'rw-list';
   panel.appendChild(list);
   win.document.body.appendChild(panel);
-  win.__RW = { vcore: true, enabled: true, _commitStatus(msg){ win.__RW._lastStatus = msg; } };
+  // _cmdOwnsPanelPosition: true matches rw_core.js's real behavior whenever it builds a fresh
+  // #rw-panel (the exact scenario this stub simulates) — see rw_core.js's own comment on why
+  // only the tool that actually built the overlay owns positioning it.
+  win.__RW = { vcore: true, enabled: true, _cmdOwnsPanelPosition: true, _commitStatus(msg){ win.__RW._lastStatus = msg; } };
   win.window = win; // some code paths read window.__RW explicitly
   win.document.defaultView = win;
   global.window = win; // module reads bare `window` too, but sandbox already injects it directly
@@ -522,6 +563,355 @@ async function main(){
     ok(r2 === undefined, '9j: a concurrent batch call is refused while one is already running');
     await p1;
     ok(win.annotationState.labels.find((l) => l.id === 'b').description === '2', '9k: the refused batch never touched its target label');
+  }
+
+  /* ===== 10. Panel styling + dragging ===== */
+  {
+    // Style injection.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const styleTag = win.document.getElementById('rw-lbl-style');
+      ok(!!styleTag, '10a: a <style> tag is injected on load');
+      ok(win.document.head._children.indexOf(styleTag) !== -1, '10b: the style tag lands in document.head');
+      ok(styleTag.textContent.indexOf('#rw-panel') !== -1 && styleTag.textContent.indexOf('background:#000') !== -1,
+        '10c: the stylesheet targets #rw-panel fields with a dark background');
+      RW._lblBuildPanel(); // idempotent re-call
+      ok(win.document.head._children.filter((c) => c.id === 'rw-lbl-style').length === 1,
+        '10d: re-running RW._lblBuildPanel never duplicates the style tag');
+    }
+
+    // Header presence/shape.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      ok(!!header, '10e: a header strip is inserted');
+      ok(panel.firstChild === header, '10f: the header is the panel\'s first child');
+      ok(header.style.cssText.indexOf('cursor:move') !== -1, '10g: the header is styled as a grab handle');
+    }
+
+    // Ownership guards — no header/drag when this tool doesn't own the panel's position.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.__RW._cmdOwnsPanelPosition = false;
+      win.annotationState = { labels: [] };
+      loadModule(win);
+      ok(!win.document.getElementById('rw-lbl-header'), '10h: no header when _cmdOwnsPanelPosition is false');
+    }
+    {
+      const win = seedCore(makeStubWindow().win);
+      const collapse = win.document.createElement('button'); collapse.id = 'rw-collapse';
+      win.document.body.appendChild(collapse);
+      win.annotationState = { labels: [] };
+      loadModule(win);
+      ok(!win.document.getElementById('rw-lbl-header'), '10i: no header when rw_panelux.js already owns the panel (#rw-collapse present)');
+    }
+
+    // Sub-threshold press+release is a click, never a drag.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 10, clientY: 10, button: 0, target: header, pointerId: 1 });
+      win.document._fire('pointermove', { clientX: 11, clientY: 11, buttons: 1 }); // dx+dy=2, threshold is 3
+      win.document._fire('pointerup', { clientX: 11, clientY: 11 });
+      ok(RW._lblPanelUserMoved === false, '10j: a sub-threshold press+release is never treated as a drag');
+      ok(!panel.style.left, '10k: the panel\'s position is never touched by a sub-threshold press');
+    }
+
+    // A press outside the header (e.g. on #rw-list) never starts a drag.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const list = win.document.getElementById('rw-list');
+      panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 10, clientY: 10, button: 0, target: list, pointerId: 2 });
+      win.document._fire('pointermove', { clientX: 400, clientY: 400, buttons: 1 });
+      win.document._fire('pointerup', { clientX: 400, clientY: 400 });
+      ok(RW._lblPanelUserMoved === false, '10l: pressing on #rw-list (not the header) never starts a drag');
+      ok(!panel.style.left, '10m: the panel never moves from a press outside the header');
+    }
+
+    // A real drag past the threshold converts right-anchoring to left/top and moves by the delta.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      panel.style.right = '12px'; panel.style.top = '12px'; // the real starting anchor from ensurePanelPositioned()
+      panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 550, clientY: 120, button: 0, target: header, pointerId: 3 });
+      win.document._fire('pointermove', { clientX: 560, clientY: 130, buttons: 1 }); // dx=10, dy=10
+      ok(panel.style.left === '510px' && panel.style.top === '110px' && panel.style.right === 'auto',
+        '10n: crossing the drag threshold converts right-anchoring to left/top and moves by the pointer delta');
+      win.document._fire('pointerup', { clientX: 560, clientY: 130 });
+      ok(RW._lblPanelUserMoved === true, '10o: releasing after a real drag marks the panel as user-moved');
+    }
+
+    // Clamping at both extremes of the viewport.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      panel.getBoundingClientRect = () => ({ left: 10, top: 10, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 4 });
+      win.document._fire('pointermove', { clientX: 5000, clientY: 5000, buttons: 1 });
+      // innerWidth 1200, innerHeight 800 (stub defaults) -> maxLeft 900, maxTop 600.
+      ok(panel.style.left === '900px' && panel.style.top === '600px', '10p: dragging far past the bottom-right clamps to the viewport edge');
+      win.document._fire('pointerup', { clientX: 5000, clientY: 5000 });
+    }
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      panel.getBoundingClientRect = () => ({ left: 500, top: 500, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 5 });
+      win.document._fire('pointermove', { clientX: -5000, clientY: -5000, buttons: 1 });
+      ok(panel.style.left === '0px' && panel.style.top === '0px', '10q: dragging far past the top-left clamps to the viewport edge');
+      win.document._fire('pointerup', { clientX: -5000, clientY: -5000 });
+    }
+
+    // Every teardown path really ends the drag — a further move afterward is ignored, not
+    // merely visually settled.
+    function startRealDrag(win, panel, header, pointerId){
+      panel.getBoundingClientRect = () => ({ left: 100, top: 100, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId });
+      win.document._fire('pointermove', { clientX: 20, clientY: 20, buttons: 1 }); // real drag: left=120, top=120
+    }
+    const teardowns = [
+      { name: 'pointerup', fire: (win) => win.document._fire('pointerup', { clientX: 20, clientY: 20 }) },
+      { name: 'pointercancel', fire: (win) => win.document._fire('pointercancel', { clientX: 20, clientY: 20 }) },
+      { name: 'lostpointercapture', fire: (win) => win.document.getElementById('rw-lbl-header')._fire('lostpointercapture', {}) },
+      { name: 'window blur', fire: (win) => win._fire('blur', {}) },
+      { name: 'buttons cleared mid-drag', fire: (win) => win.document._fire('pointermove', { clientX: 30, clientY: 30, buttons: 0 }) },
+    ];
+    teardowns.forEach((t, i) => {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      startRealDrag(win, panel, header, 100 + i);
+      t.fire(win);
+      const settledLeft = panel.style.left;
+      win.document._fire('pointermove', { clientX: 900, clientY: 900, buttons: 1 });
+      ok(panel.style.left === settledLeft, '10r-' + t.name + ': a move after ' + t.name + ' is ignored, drag stays ended');
+    });
+
+    // The subordinate disable flag turns the whole feature off.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      RW._lblPanelDrag = false;
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 6 });
+      win.document._fire('pointermove', { clientX: 200, clientY: 200, buttons: 1 });
+      win.document._fire('pointerup', { clientX: 200, clientY: 200 });
+      ok(!panel.style.left && RW._lblPanelUserMoved === false, '10s: RW._lblPanelDrag = false disables dragging entirely');
+    }
+
+    // RW._lblResetPanel() restores the default top-right anchor.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 7 });
+      win.document._fire('pointermove', { clientX: 30, clientY: 30, buttons: 1 });
+      win.document._fire('pointerup', { clientX: 30, clientY: 30 });
+      ok(RW._lblPanelUserMoved === true, 'precondition: panel was dragged before reset');
+      RW._lblResetPanel();
+      ok(RW._lblPanelUserMoved === false && panel.style.top === '12px' && panel.style.right === '12px',
+        '10t: RW._lblResetPanel() clears the moved flag and re-pins top-right');
+    }
+
+    // A window resize clamps a dragged (but not yet moved) panel back on-screen.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      const header = win.document.getElementById('rw-lbl-header');
+      panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 8 });
+      win.document._fire('pointermove', { clientX: 30, clientY: 30, buttons: 1 });
+      win.document._fire('pointerup', { clientX: 30, clientY: 30 });
+      // Simulate a shrunk viewport leaving the dragged panel off-screen.
+      panel.getBoundingClientRect = () => ({ left: 1150, top: -50, width: 300, height: 200 });
+      win._fire('resize', {});
+      ok(panel.style.left === '900px' && panel.style.top === '0px',
+        '10u: a resize clamps a previously-dragged panel back fully on-screen');
+    }
+
+    // Resize never touches a panel that was never dragged (still on its default anchor).
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [] };
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-panel');
+      win._fire('resize', {});
+      ok(!panel.style.left, '10v: resize never writes a pixel-left position onto a panel still on its default anchor');
+    }
+  }
+
+  /* ===== 11. Stale-preview invalidation — the real live bug ===== */
+  {
+    // The literal reported scenario: Preview runs once under one setup ("set" mode overwriting
+    // description to "test"), the fields are then reconfigured to a genuinely different setup
+    // (Find & Replace, "code" -> "test") without clicking Preview again — Apply must refuse
+    // rather than silently commit the first, no-longer-visible proposal.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'AN02', 'code number') ] };
+      makeFakeHost(win, win.annotationState.labels);
+      const RW = loadModule(win);
+      RW._lblOpenGroup('AN02');
+      const group = RW._lblGroups()[0];
+
+      // First: "Whole-field set", description -> "test" (matches the observed committed value).
+      win.document.getElementById('rw-lbl-mode').value = 'set';
+      win.document.getElementById('rw-lbl-set-desc-on').checked = true;
+      win.document.getElementById('rw-lbl-set-desc').value = 'test';
+      RW._lblRunPreview(group);
+      ok(RW._lblLastProposals[0].after.description === 'test', '11a: precondition — the first preview really does propose a whole-field overwrite to "test"');
+
+      // Then: switch to Find & Replace and finalize different fields — via real events, the way
+      // typing/selecting in a browser actually fires them — without ever clicking Preview again.
+      win.document.getElementById('rw-lbl-mode')._fire('change', {});
+      win.document.getElementById('rw-lbl-mode').value = 'replace';
+      win.document.getElementById('rw-lbl-mode')._fire('change', {});
+      win.document.getElementById('rw-lbl-find').value = 'code';
+      win.document.getElementById('rw-lbl-find')._fire('input', {});
+      win.document.getElementById('rw-lbl-replace').value = 'test';
+      win.document.getElementById('rw-lbl-replace')._fire('input', {});
+      win.document.getElementById('rw-lbl-opt-word').checked = true;
+      win.document.getElementById('rw-lbl-opt-word')._fire('change', {});
+
+      ok(RW._lblLastProposals === null, '11b: reconfiguring any field after Preview invalidates it — the stale "test" overwrite is gone');
+      RW._lblRunApply();
+      ok(win.__RW._lastStatus === 'run Preview first', '11c: Apply refuses to run on a stale/absent preview instead of committing it');
+      ok(win.annotationState.labels[0].description === 'code number', '11d: the label is never touched — this is the load-bearing regression guard for the live bug');
+
+      // Running Preview again now correctly proposes the partial replace, not a full overwrite.
+      RW._lblRunPreview(group);
+      ok(RW._lblLastProposals[0].after.description === 'test number', '11e: a fresh Preview under the finalized Find & Replace setup proposes the correct partial replace');
+    }
+
+    // Every other input that can desync a preview from what's on screen, one at a time.
+    function freshPreview(){
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'aa'), makeLabel('b', 'W1', 'bb') ] };
+      const RW = loadModule(win);
+      RW._lblOpenGroup('W1');
+      const group = RW._lblGroups()[0];
+      win.document.getElementById('rw-lbl-mode').value = 'set';
+      win.document.getElementById('rw-lbl-set-desc-on').checked = true;
+      win.document.getElementById('rw-lbl-set-desc').value = 'X';
+      RW._lblRunPreview(group);
+      ok(!!RW._lblLastProposals, 'precondition: a preview exists');
+      return { win, RW };
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-row-b')._fire('change', { target: { checked: false } });
+      ok(RW._lblLastProposals === null, '11f: unchecking a per-row selection checkbox invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-select-none')._fire('click', {});
+      ok(RW._lblLastProposals === null, '11g: the "None" selection button invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-select-all')._fire('click', {});
+      ok(RW._lblLastProposals === null, '11h: the "All" selection button invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-set-code-on')._fire('change', {});
+      ok(RW._lblLastProposals === null, '11i: toggling "Set code" invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-set-code')._fire('input', {});
+      ok(RW._lblLastProposals === null, '11j: editing the "Set code" text invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-set-desc')._fire('input', {});
+      ok(RW._lblLastProposals === null, '11k: editing the "Set description" textarea invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-opt-case')._fire('change', {});
+      ok(RW._lblLastProposals === null, '11l: toggling "case-sensitive" invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-opt-regex')._fire('change', {});
+      ok(RW._lblLastProposals === null, '11m: toggling "regex" invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-template-select')._fire('change', {});
+      ok(RW._lblLastProposals === null, '11n: changing the template label selector invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-template-text')._fire('input', {});
+      ok(RW._lblLastProposals === null, '11o: editing the template text invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-template-text')._fire('select', {});
+      ok(RW._lblLastProposals === null, '11p: changing the template box\'s own text selection invalidates the preview');
+    }
+    {
+      const { win, RW } = freshPreview();
+      win.document.getElementById('rw-lbl-template-replacement')._fire('input', {});
+      ok(RW._lblLastProposals === null, '11q: editing the template replacement text invalidates the preview');
+    }
+
+    // Invalidating before any preview ever ran is a harmless no-op — it must not overwrite the
+    // status line with "inputs changed" noise when there was nothing to invalidate.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'aa'), makeLabel('b', 'W1', 'bb') ] };
+      const RW = loadModule(win);
+      RW._lblOpenGroup('W1');
+      win.__RW._lastStatus = undefined;
+      win.document.getElementById('rw-lbl-find')._fire('input', {});
+      ok(win.__RW._lastStatus === undefined, '11r: invalidating with no prior preview is a silent no-op');
+    }
+
+    // The preview list DOM is actually cleared, not just the data — otherwise a stale row stays
+    // visibly checked while claiming (via status) that a fresh Preview is needed.
+    {
+      const { win, RW } = freshPreview();
+      const list = win.document.getElementById('rw-lbl-preview-list');
+      ok(list._children.length > 0, 'precondition: the preview list has rendered rows');
+      win.document.getElementById('rw-lbl-find')._fire('input', {});
+      ok(list._children.length === 0, '11s: invalidation also clears the rendered preview list, not only RW._lblLastProposals');
+    }
   }
 
   console.log(pass + ' passed, ' + fail + ' failed');

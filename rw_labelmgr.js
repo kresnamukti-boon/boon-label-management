@@ -271,14 +271,178 @@
     panel.style.overflowY = 'auto';
   }
 
+  // Injects one <style> covering every field this panel builds. The host page's own Tailwind
+  // preflight sets `color: inherit` on form controls, so an <input>/<textarea>/<select> here
+  // inherits #rw-panel's light `color:#eee` (rw_core.js) for its TEXT while keeping the
+  // browser's default WHITE field background — white text would be the usual problem on a dark
+  // host, but here it's the opposite: light text on a still-white field is what went invisible.
+  // A stylesheet (not per-element cssText) reaches ::placeholder and <option>, which inline
+  // styles can't, and covers every field site this panel has (RW._lblBuildModeUI, RW._lblOpenGroup)
+  // plus anything added later, in one place.
+  function ensurePanelStyle(){
+    if (document.getElementById('rw-lbl-style')) return;
+    const style = mkEl('style', { id: 'rw-lbl-style' });
+    style.textContent = [
+      '#rw-panel input:not([type="checkbox"]):not([type="radio"]), #rw-panel textarea, #rw-panel select {',
+      '  background:#000; color:#eee; border:1px solid #666; border-radius:3px; padding:1px 3px;',
+      '}',
+      '#rw-panel select option { background:#000; color:#eee; }',
+      '#rw-panel input::placeholder, #rw-panel textarea::placeholder { color:#888; }',
+      // Checkboxes are excluded from the black-background rule above on purpose: Chrome paints
+      // the box itself from background-color, so a black box would read as permanently checked.
+      // accent-color is the correct knob for a legible box+checkmark on a dark panel.
+      '#rw-panel input[type="checkbox"] { accent-color:#4a9eff; }',
+    ].join('\n');
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  /* ---------- draggable panel ---------- */
+  // Ports boon-command-line's own draggable-#rw-panel design (its rw_cmdline.js, round 13) —
+  // this repo deliberately doesn't vendor that module, so without this the panel stays pinned
+  // wherever ensurePanelPositioned() put it for the whole session, with no way to move it off
+  // whatever it's covering. Same pointer-event lifecycle: document-level capture-phase
+  // pointermove/up/cancel listeners added per drag and really removed on teardown, several
+  // independent teardown paths so a drag can never get stuck "active", and the panel's rect
+  // resolved once per drag, never mid-drag.
+  RW._lblPanelDrag = true;        // subordinate disable flag
+  RW._lblPanelThreshold = 3;      // px (Manhattan) before a press counts as a real drag, not a click
+  RW._lblPanelUserMoved = false;  // once true, ensurePanelPositioned's own "already positioned"
+                                   // guard (it checks style.left/top/right/bottom) stops re-pinning
+
+  const dragState = { active: false, dragging: false, startX: 0, startY: 0, rect: null };
+
+  function clampBox(left, top, width, height){
+    const maxLeft = Math.max(0, window.innerWidth - width);
+    const maxTop = Math.max(0, window.innerHeight - height);
+    return { left: Math.min(Math.max(0, left), maxLeft), top: Math.min(Math.max(0, top), maxTop) };
+  }
+
+  // Console escape hatch + the only place outside a live drag that needs to clamp a stale
+  // position back on-screen (a resize after the user moved the panel). A no-op before any drag
+  // has happened — the default top-right anchor is already viewport-relative and needs no clamp.
+  RW._lblClampPanel = function(){
+    const panel = document.getElementById('rw-panel');
+    if (!panel || !RW._lblPanelUserMoved) return;
+    const r = panel.getBoundingClientRect();
+    const c = clampBox(r.left, r.top, r.width, r.height);
+    panel.style.left = c.left + 'px';
+    panel.style.top = c.top + 'px';
+  };
+
+  // The only way back to the default top-right layout, since this project persists nothing
+  // across pages/reloads — a fresh paste already re-pins on its own; this is for resetting
+  // mid-session.
+  RW._lblResetPanel = function(){
+    RW._lblPanelUserMoved = false;
+    const panel = document.getElementById('rw-panel');
+    if (!panel) return;
+    panel.style.left = ''; panel.style.top = ''; panel.style.right = ''; panel.style.bottom = '';
+    ensurePanelPositioned();
+  };
+
+  function panelOnPointerMove(e){
+    if (!dragState.active) return;
+    if (typeof e.buttons === 'number' && (e.buttons & 1) === 0){ panelOnPointerEnd(); return; }
+    const dx = e.clientX - dragState.startX;
+    const dy = e.clientY - dragState.startY;
+    const panel = document.getElementById('rw-panel');
+    if (!dragState.dragging){
+      if (Math.abs(dx) + Math.abs(dy) <= RW._lblPanelThreshold) return;
+      dragState.dragging = true;
+      dragState.rect = panel.getBoundingClientRect(); // cached once — never re-read mid-drag
+      // First real movement converts the right-anchored panel to a left-anchored one, from its
+      // own live rect, so it never double-anchors and stretches between both edges.
+      panel.style.left = dragState.rect.left + 'px';
+      panel.style.right = 'auto';
+    }
+    const r = dragState.rect;
+    const c = clampBox(r.left + dx, r.top + dy, r.width, r.height);
+    panel.style.left = c.left + 'px';
+    panel.style.top = c.top + 'px';
+  }
+
+  function panelOnPointerEnd(){
+    if (!dragState.active) return;
+    dragState.active = false;
+    panelRemoveListeners();
+    if (dragState.dragging) RW._lblPanelUserMoved = true;
+    dragState.dragging = false;
+  }
+  function panelOnLostCapture(){ panelOnPointerEnd(); }
+  function panelOnWindowBlur(){ panelOnPointerEnd(); }
+
+  function panelAddListeners(){
+    document.addEventListener('pointermove', panelOnPointerMove, true);
+    document.addEventListener('pointerup', panelOnPointerEnd, true);
+    document.addEventListener('pointercancel', panelOnPointerEnd, true);
+    const header = document.getElementById('rw-lbl-header');
+    if (header && header.addEventListener) header.addEventListener('lostpointercapture', panelOnLostCapture);
+  }
+  function panelRemoveListeners(){
+    document.removeEventListener('pointermove', panelOnPointerMove, true);
+    document.removeEventListener('pointerup', panelOnPointerEnd, true);
+    document.removeEventListener('pointercancel', panelOnPointerEnd, true);
+    const header = document.getElementById('rw-lbl-header');
+    if (header && header.removeEventListener) header.removeEventListener('lostpointercapture', panelOnLostCapture);
+  }
+
+  function panelOnPointerDown(e){
+    if (!RW._lblPanelDrag) return;
+    // Same ownership check RW._cmdRepositionOverlay/boon-command-line's own drag use — never
+    // move a panel some other tool mounted/positions differently.
+    if (!RW._cmdOwnsPanelPosition) return;
+    if (e.button !== 0) return; // left button only
+    const panel = document.getElementById('rw-panel');
+    if (!panel) return;
+    const header = document.getElementById('rw-lbl-header');
+    if (!header) return;
+    let n = e.target, hops = 0, onHeader = false;
+    while (n && n.nodeType === 1 && hops++ < 32){
+      if (n === header) { onHeader = true; break; }
+      if (n === panel) break;
+      n = n.parentElement;
+    }
+    if (!onHeader) return;
+
+    dragState.active = true;
+    dragState.dragging = false;
+    dragState.startX = e.clientX;
+    dragState.startY = e.clientY;
+    if (e.target && e.target.setPointerCapture){
+      try { e.target.setPointerCapture(e.pointerId); } catch (_err) { /* not connected — ignore */ }
+    }
+    panelAddListeners();
+  }
+
+  // Inserted as #rw-panel's first child (before #rw-commit-status) — a grab strip. Deliberately
+  // has no click handler at all (unlike boon-command-line's own header, which also toggles
+  // collapse on click and so needs to swallow one post-drag click) — nothing to suppress here.
+  // position:sticky matters because ensurePanelPositioned() gives the panel its own
+  // overflow-y:auto — without it, this strip would scroll out of reach on a page with many
+  // groups.
+  function ensurePanelHeader(){
+    if (document.getElementById('rw-lbl-header')) return;
+    if (!RW._cmdOwnsPanelPosition) return;
+    if (document.getElementById('rw-collapse')) return; // rw_panelux.js's own header already owns this panel
+    const panel = document.getElementById('rw-panel');
+    if (!panel) return;
+    const header = mkEl('div', { id: 'rw-lbl-header', innerText: 'Label Manager' },
+      'cursor:move;user-select:none;font-weight:bold;font-size:12px;padding:2px 4px;margin:-8px -8px 6px;border-bottom:1px solid #444;position:sticky;top:0;background:#222;');
+    panel.insertBefore(header, panel.firstChild);
+    panel.addEventListener('pointerdown', panelOnPointerDown, true);
+    if (window.addEventListener) window.addEventListener('blur', panelOnWindowBlur);
+    if (window.addEventListener) window.addEventListener('resize', RW._lblClampPanel);
+  }
+
   // Builds the whole panel section once, idempotently, into #rw-list.
   RW._lblBuildPanel = function(){
     ensurePanelPositioned();
+    ensurePanelStyle();
+    ensurePanelHeader();
     if (document.getElementById('rw-lbl-root')) return;
     const list = document.getElementById('rw-list');
     if (!list) return;
     const root = mkEl('div', { id: 'rw-lbl-root' }, 'border-top:1px solid #444;margin-top:6px;padding-top:6px;');
-    root.appendChild(mkEl('div', { innerText: 'Label Manager' }, 'font-weight:bold;font-size:12px;margin-bottom:4px;'));
     const toolbar = mkEl('div', { id: 'rw-lbl-toolbar' });
     root.appendChild(toolbar);
     root.appendChild(mkEl('div', { id: 'rw-lbl-group-list' }, 'max-height:120px;overflow-y:auto;margin:4px 0;'));
@@ -313,6 +477,22 @@
     }
   };
 
+  // Any input that could change what a computed proposal would be — the mode, any Find &
+  // Replace field/checkbox, any Whole-field-set field/checkbox, any template field, or which
+  // labels are selected — invalidates a previously-run Preview. Without this, editing a field
+  // AFTER Preview but BEFORE Apply silently commits whatever the STALE preview computed instead
+  // of what's now configured on screen — confirmed as a real live bug: Preview ran once under
+  // one setup, the Find & Replace fields were then finalized to a different setup, and Apply
+  // committed the first, no-longer-visible proposal instead. Enforces this repo's own "preview
+  // before apply, always" design invariant as code, not just documentation.
+  RW._lblInvalidatePreview = function(){
+    if (!RW._lblLastProposals) return;
+    RW._lblLastProposals = null;
+    const list = document.getElementById('rw-lbl-preview-list');
+    if (list) clearChildren(list);
+    RW._commitStatus('inputs changed — Preview again before Apply');
+  };
+
   // Opens a group's detail view: per-entry checkboxes, mode selector, preview/apply.
   RW._lblOpenGroup = function(code){
     RW._lblActiveGroupCode = code;
@@ -329,6 +509,7 @@
     for (const l of group.entries){
       rows.appendChild(mkCheckboxRow('rw-lbl-row-' + l.id, truncate(l.description || '(no description)', 60), true, (e) => {
         if (e.target.checked) RW._lblSelectedIds.add(l.id); else RW._lblSelectedIds.delete(l.id);
+        RW._lblInvalidatePreview();
       }));
     }
     detail.appendChild(rows);
@@ -336,10 +517,12 @@
     const selectBar = mkEl('div', {});
     selectBar.appendChild(mkBtn('rw-lbl-select-all', 'All', 'Select every label in this group', () => {
       group.entries.forEach((l) => { RW._lblSelectedIds.add(l.id); const el = document.getElementById('rw-lbl-row-' + l.id); if (el) el.checked = true; });
+      RW._lblInvalidatePreview();
     }));
     selectBar.appendChild(mkBtn('rw-lbl-select-none', 'None', 'Deselect every label in this group', () => {
       RW._lblSelectedIds.clear();
       group.entries.forEach((l) => { const el = document.getElementById('rw-lbl-row-' + l.id); if (el) el.checked = false; });
+      RW._lblInvalidatePreview();
     }));
     detail.appendChild(selectBar);
 
@@ -367,19 +550,29 @@
 
     const setPane = mkEl('div', { id: 'rw-lbl-pane-set' });
     const setCodeRow = mkEl('div', {}, 'font-size:11px;margin:2px 0;');
-    setCodeRow.appendChild(mkEl('input', { type: 'checkbox', id: 'rw-lbl-set-code-on' }));
+    const setCodeOn = mkEl('input', { type: 'checkbox', id: 'rw-lbl-set-code-on' });
+    setCodeOn.addEventListener('change', () => RW._lblInvalidatePreview());
+    setCodeRow.appendChild(setCodeOn);
     setCodeRow.appendChild(document.createTextNode(' Set code: '));
-    setCodeRow.appendChild(mkEl('input', { type: 'text', id: 'rw-lbl-set-code' }, UI.NUM + 'width:120px;'));
+    const setCodeInp = mkEl('input', { type: 'text', id: 'rw-lbl-set-code' }, UI.NUM + 'width:120px;');
+    setCodeInp.addEventListener('input', () => RW._lblInvalidatePreview());
+    setCodeRow.appendChild(setCodeInp);
     setPane.appendChild(setCodeRow);
-    setPane.appendChild(mkCheckboxRow('rw-lbl-set-desc-on', 'Set description:', false));
-    setPane.appendChild(mkEl('textarea', { id: 'rw-lbl-set-desc', rows: 3 }, 'width:95%;font-size:11px;'));
+    setPane.appendChild(mkCheckboxRow('rw-lbl-set-desc-on', 'Set description:', false, () => RW._lblInvalidatePreview()));
+    const setDescInp = mkEl('textarea', { id: 'rw-lbl-set-desc', rows: 3 }, 'width:95%;font-size:11px;');
+    setDescInp.addEventListener('input', () => RW._lblInvalidatePreview());
+    setPane.appendChild(setDescInp);
 
     const replacePane = mkEl('div', { id: 'rw-lbl-pane-replace' });
-    replacePane.appendChild(mkFieldRow('Find:', mkEl('input', { type: 'text', id: 'rw-lbl-find' }, 'width:70%;font-size:11px;')));
-    replacePane.appendChild(mkFieldRow('Replace:', mkEl('input', { type: 'text', id: 'rw-lbl-replace' }, 'width:70%;font-size:11px;')));
-    replacePane.appendChild(mkCheckboxRow('rw-lbl-opt-case', 'case-sensitive', false));
-    replacePane.appendChild(mkCheckboxRow('rw-lbl-opt-word', 'whole word', false));
-    replacePane.appendChild(mkCheckboxRow('rw-lbl-opt-regex', 'regex', false));
+    const findInp = mkEl('input', { type: 'text', id: 'rw-lbl-find' }, 'width:70%;font-size:11px;');
+    findInp.addEventListener('input', () => RW._lblInvalidatePreview());
+    replacePane.appendChild(mkFieldRow('Find:', findInp));
+    const replaceInp = mkEl('input', { type: 'text', id: 'rw-lbl-replace' }, 'width:70%;font-size:11px;');
+    replaceInp.addEventListener('input', () => RW._lblInvalidatePreview());
+    replacePane.appendChild(mkFieldRow('Replace:', replaceInp));
+    replacePane.appendChild(mkCheckboxRow('rw-lbl-opt-case', 'case-sensitive', false, () => RW._lblInvalidatePreview()));
+    replacePane.appendChild(mkCheckboxRow('rw-lbl-opt-word', 'whole word', false, () => RW._lblInvalidatePreview()));
+    replacePane.appendChild(mkCheckboxRow('rw-lbl-opt-regex', 'regex', false, () => RW._lblInvalidatePreview()));
 
     const templatePane = mkEl('div', { id: 'rw-lbl-pane-template' });
     const templateSel = mkEl('select', { id: 'rw-lbl-template-select' }, UI.BTN);
@@ -389,12 +582,18 @@
       const l = group.entries.find((e) => e.id === templateSel.value);
       templateText.value = (l && l.description) || '';
     }
-    templateSel.addEventListener('change', syncTemplateText);
+    templateSel.addEventListener('change', () => { syncTemplateText(); RW._lblInvalidatePreview(); });
     templatePane.appendChild(mkEl('div', { innerText: 'Template label:' }, UI.LBL));
     templatePane.appendChild(templateSel);
+    templateText.addEventListener('input', () => RW._lblInvalidatePreview());
+    // The selected SUBSTRING, not just the box's text, drives this mode's computation — a
+    // 'select' event (mouse or keyboard selection change) changes that just as much as typing.
+    templateText.addEventListener('select', () => RW._lblInvalidatePreview());
     templatePane.appendChild(templateText);
     templatePane.appendChild(mkEl('div', { innerText: 'Select text above, type its replacement, then Preview:' }, UI.LBL));
-    templatePane.appendChild(mkEl('input', { type: 'text', id: 'rw-lbl-template-replacement' }, 'width:95%;font-size:11px;'));
+    const templateReplacementInp = mkEl('input', { type: 'text', id: 'rw-lbl-template-replacement' }, 'width:95%;font-size:11px;');
+    templateReplacementInp.addEventListener('input', () => RW._lblInvalidatePreview());
+    templatePane.appendChild(templateReplacementInp);
     syncTemplateText();
 
     wrap.appendChild(setPane);
@@ -405,7 +604,7 @@
       replacePane.style.display = modeSel.value === 'replace' ? '' : 'none';
       templatePane.style.display = modeSel.value === 'template' ? '' : 'none';
     }
-    modeSel.addEventListener('change', syncPanes);
+    modeSel.addEventListener('change', () => { syncPanes(); RW._lblInvalidatePreview(); });
     syncPanes();
     return wrap;
   };

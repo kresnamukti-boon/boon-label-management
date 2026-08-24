@@ -36,8 +36,9 @@ bash build_loader.sh
 1. Navigate to a Constructions Tagger annotation page.
 2. Press **F12** → **Console** tab.
 3. Paste the entire contents of `labels_loader.js`, press **Enter**.
-4. A dark floating panel titled **Label Manager** appears pinned to the **top-right corner** of
-   the browser window, once the page is ready (up to ~30s).
+4. A dark floating panel appears pinned to the **top-right corner** of the browser window, once
+   the page is ready (up to ~30s). Drag it anywhere by its **Label Manager** header strip if it's
+   covering something you need — `__RW._lblResetPanel()` in the console puts it back top-right.
 5. **Open any one label once via the app's own UI first** (e.g. click an existing label pin, or
    New Label then Cancel) if you haven't already this session — the label modal's DOM is built
    lazily on first use, and this add-on's commit step needs it to exist. If you skip this, a
@@ -47,6 +48,10 @@ Paste again after each page navigation — nothing here persists across a reload
 
 ## Label Manager
 
+- The panel is draggable by its **Label Manager** header strip only — click-and-drag anywhere
+  else (a group row, a button, inside a textarea) behaves normally instead of moving the panel.
+  It doesn't persist across a reload; a fresh paste always starts back at the top-right corner,
+  and `__RW._lblResetPanel()` returns it there mid-session too.
 - **Refresh Groups** re-scans the label catalog and lists every code shared by 2 or more labels
   (check **show single-entry groups** to see codes with only one label too). Click a group to
   open it.
@@ -64,7 +69,9 @@ Paste again after each page navigation — nothing here persists across a reload
     in the group.
 - **Preview** computes every proposed change without touching anything. Changed rows get their
   own checkbox (checked by default) so you can opt any individual label out before applying;
-  unmatched/unchanged rows are shown, not applied.
+  unmatched/unchanged rows are shown, not applied. Editing any field, checkbox, mode, or
+  selection afterward clears the preview and requires clicking **Preview** again before **Apply**
+  can run — Apply always commits exactly what's currently shown, never an older computation.
 - **Apply** commits every checked, changed row — one at a time, through the app's own Create/Edit
   Label dialog exactly as if you'd edited each by hand (see "How committing works" below). The
   app's own success toast and a brief modal flash will appear once per label in the batch — this
