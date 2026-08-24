@@ -281,6 +281,30 @@ async function main(){
     ok(groups[0].code === 'W1' && groups[0].count === 3, '1b: W1 group has 3 entries, sorted first');
     ok(groups[1].code === 'X2' && groups[1].count === 1, '1c: X2 group has 1 entry');
     ok(!groups.some((g) => g.code === 'D3'), '1d: soft-deleted label never forms its own group');
+
+    // distinctDescriptionCount + the group-list row text it feeds — a group of same-code
+    // entries carrying genuinely different descriptions used to be indistinguishable, at the
+    // list level, from one where every entry says the same thing.
+    ok(groups[0].distinctDescriptionCount === 3, '1e: W1\'s 3 entries have 3 distinct descriptions ("first"/"second"/"third")');
+    ok(groups[1].distinctDescriptionCount === 1, '1f: a single-entry group trivially has 1 distinct description');
+    ok(RW._lblGroupRowText(groups[0]) === 'W1  (3 labels, 3 descriptions)', '1g: row text surfaces the mixed-description case');
+    ok(RW._lblGroupRowText(groups[1]) === 'X2  (1 label)', '1h: a single-entry group\'s row omits the description count entirely (nothing to distinguish)');
+  }
+  {
+    // Fresh window+module — loadModule() closes over annotationState at load time, so this
+    // needs its own pair rather than reassigning win.annotationState on the one above.
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [
+      makeLabel('a', 'MW1', 'same text'),
+      makeLabel('b', 'MW1', 'same text'),
+      makeLabel('c', 'MW1', ' same text '), // whitespace-only difference — still counts as the same
+      makeLabel('d', 'MW1', ''),
+      makeLabel('e', 'MW1', null), // no description at all — treated the same as ''
+    ] };
+    const RW = loadModule(win);
+    const uniformGroups = RW._lblGroups();
+    ok(uniformGroups[0].distinctDescriptionCount === 2, '1i: trimmed-equal descriptions collapse to one; a genuinely empty/absent description is its own distinct value');
+    ok(RW._lblGroupRowText(uniformGroups[0]) === 'MW1  (5 labels, 2 descriptions)', '1j: row text for a mostly-uniform group with one real outlier');
   }
 
   /* ===== 2. RW._lblBuildFindMatcher / RW._lblApplyReplace ===== */
@@ -367,6 +391,7 @@ async function main(){
     const rowTexts = () => groupList._children.map((c) => c.innerText);
     ok(rowTexts().some((t) => t.indexOf('W1') === 0), '4d: W1 (count 3) is listed by default');
     ok(!rowTexts().some((t) => t.indexOf('X2') === 0), '4e: X2 (count 1) is hidden by default');
+    ok(rowTexts().some((t) => t === 'W1  (3 labels, 3 descriptions)'), '4h: the group row shows the distinct-description count, not just the entry count');
     const showSingles = win.document.getElementById('rw-lbl-show-singles');
     showSingles.checked = true;
     showSingles._fire('change', {});

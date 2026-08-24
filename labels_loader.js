@@ -63,9 +63,15 @@
   /* ---------- pure helpers (no DOM) ---------- */
 
   // Groups the live label catalog by code, excluding soft-deleted entries (label._deleted) —
-  // mirroring the host app's own editLabelCode guard. Returns [{code, count, entries}],
-  // sorted by count descending. `entries` holds the real catalog objects (read here, never
-  // mutated directly — see CLAUDE.md "Design invariants").
+  // mirroring the host app's own editLabelCode guard. Returns [{code, count, entries,
+  // distinctDescriptionCount}], sorted by count descending. `entries` holds the real catalog
+  // objects (read here, never mutated directly — see CLAUDE.md "Design invariants").
+  // `distinctDescriptionCount` — the number of distinct (trimmed) description strings among the
+  // group's entries — exists because the group list only ever showed `code (count)`: a group of
+  // several same-code labels carrying genuinely different descriptions (a real, expected catalog
+  // shape — see CLAUDE.md's live investigation) looked identical, at the list level, to a group
+  // where every entry says the same thing. This is what lets the list row flag that difference
+  // without requiring a click into the group first.
   RW._lblGroups = function(){
     const cat = (typeof annotationState !== 'undefined' && Array.isArray(annotationState.labels))
       ? annotationState.labels : [];
@@ -77,7 +83,10 @@
       byCode.get(code).push(l);
     }
     const groups = [];
-    for (const [code, entries] of byCode) groups.push({ code, count: entries.length, entries });
+    for (const [code, entries] of byCode){
+      const distinctDescriptionCount = new Set(entries.map((l) => (l.description || '').trim())).size;
+      groups.push({ code, count: entries.length, entries, distinctDescriptionCount });
+    }
     groups.sort((a, b) => b.count - a.count);
     return groups;
   };
@@ -767,11 +776,27 @@
     }
     for (const g of groups){
       const row = mkEl('div', {}, 'cursor:pointer;padding:2px 4px;font-size:11px;');
-      row.innerText = g.code + '  (' + g.count + ')';
+      row.innerText = RW._lblGroupRowText(g);
       row.title = 'Click to open this group';
       row.addEventListener('click', () => RW._lblOpenGroup(g.code));
       container.appendChild(row);
     }
+  };
+
+  // The group-list row's own text — split out so it's testable without a DOM. A single-entry
+  // group never shows a description count (there's nothing to distinguish it against); a
+  // multi-entry group always does, even when every entry agrees (e.g. "4 labels, 1 description"
+  // reads as confirmably uniform, distinct from "4 labels, 3 descriptions" needing a closer
+  // look) — this is precisely the information that used to be invisible until you opened the
+  // group, per a real user report.
+  RW._lblGroupRowText = function(g){
+    const labelWord = g.count === 1 ? 'label' : 'labels';
+    let text = g.code + '  (' + g.count + ' ' + labelWord;
+    if (g.count > 1){
+      const dc = g.distinctDescriptionCount;
+      text += ', ' + dc + ' description' + (dc === 1 ? '' : 's');
+    }
+    return text + ')';
   };
 
   // Any input that could change what a computed proposal would be — the mode, any Find &
