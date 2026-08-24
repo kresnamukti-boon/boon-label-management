@@ -14,18 +14,19 @@ label in the group that contains it. It can also do the reverse: apply a *differ
 already-existing label to every annotation a group's labels are already sitting on.
 
 This repo is a standalone sibling to `boon-tagger-mask` (the Region Workbench), `boon-ocr`, and
-`boon-command-line` (all under `~/Projects/boon-projects/`) — no coupling to any of them.
+`boon-command-line` (all under `~/Projects/boon-projects/`) — no coupling to any of them. It
+mounts its own floating window and never depends on any of them being loaded, in any order (see
+"Coexisting with other RW tools" below).
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `rw_core.js` | vendored from `boon-command-line` — minimal `__RW` + panel bootstrap this add-on mounts into |
-| `rw_labelmgr.js` | the add-on itself — grouping, the three edit modes, preview/undo, and the commit path |
-| `build_loader.sh` | concatenates `rw_core.js` + `rw_labelmgr.js` into `labels_loader.js` |
+| `rw_labelmgr.js` | the whole add-on — self-contained: own bootstrap, own floating window, grouping, the four modes, preview/undo, and the commit paths |
+| `build_loader.sh` | wraps `rw_labelmgr.js` in the app-ready wait, producing `labels_loader.js` |
 | `labels_loader.js` | generated output — paste this |
 | `verify_labels.js` | synthetic Node harness (no browser, no network) |
-| `tools/` | a zero-dependency CDP client plus the read-only probes used to investigate the host app's real label data model before writing this add-on — see `CLAUDE.md` for the full findings |
+| `tools/` | a zero-dependency CDP client plus the read-only probes used to investigate the host app's real label/annotation data model before writing this add-on — see `CLAUDE.md` for the full findings |
 
 **To rebuild** after editing `rw_labelmgr.js`:
 ```bash
@@ -37,22 +38,37 @@ bash build_loader.sh
 1. Navigate to a Constructions Tagger annotation page.
 2. Press **F12** → **Console** tab.
 3. Paste the entire contents of `labels_loader.js`, press **Enter**.
-4. A dark floating panel appears pinned to the **top-right corner** of the browser window, once
-   the page is ready (up to ~30s). Drag it anywhere by its **Label Manager** header strip if it's
-   covering something you need — `__RW._lblResetPanel()` in the console puts it back top-right.
+4. A dark floating panel — its own window, separate from any other RW-family tool's — appears
+   pinned to the **top-right corner** of the browser window, once the page is ready (up to
+   ~30s). Drag it anywhere by its **Label Manager** header strip if it's covering something you
+   need — `__RW._lblResetPanel()` in the console puts it back top-right. Click the **▼** caret in
+   the header to collapse it out of the way without closing it; click the **▶** it becomes to
+   expand again.
 5. **Open any one label once via the app's own UI first** (e.g. click an existing label pin, or
    New Label then Cancel) if you haven't already this session — the label modal's DOM is built
    lazily on first use, and this add-on's commit step needs it to exist. If you skip this, a
    commit reports `no-modal-dom` rather than silently failing.
 
-Paste again after each page navigation — nothing here persists across a reload.
+Paste again after each page navigation — nothing here persists across a reload, including the
+collapsed/expanded state and panel position.
+
+## Coexisting with other RW tools
+
+This add-on builds and owns its own floating window (`#rw-lbl-panel`), completely separate from
+whatever DOM `boon-command-line`'s `console_loader.js` or `boon-ocr`'s `ocr_loader.js` might
+build. Paste any of the three in any order, any subset of them, on the same page — none of them
+mounts into or reads from another's DOM, so there's nothing to conflict. This used to not be
+true: an earlier version of this add-on reused `boon-command-line`'s own shared panel, which is
+why it used to visually attach itself as a row underneath `boon-command-line`'s command bar
+whenever that loader ran first. See `CLAUDE.md`'s "own floating window" round for the fix.
 
 ## Label Manager
 
 - The panel is draggable by its **Label Manager** header strip only — click-and-drag anywhere
   else (a group row, a button, inside a textarea) behaves normally instead of moving the panel.
-  It doesn't persist across a reload; a fresh paste always starts back at the top-right corner,
-  and `__RW._lblResetPanel()` returns it there mid-session too.
+  Clicking the caret at the strip's left edge collapses/expands the panel instead of dragging it.
+  Nothing here persists across a reload; a fresh paste always starts back at the top-right
+  corner, expanded, and `__RW._lblResetPanel()` returns it there mid-session too.
 - **Refresh Groups** re-scans the label catalog and lists every code shared by 2 or more labels
   (check **show single-entry groups** to see codes with only one label too). Click a group to
   open it.

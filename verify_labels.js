@@ -155,20 +155,12 @@ function loadModule(win, extraGlobals){
   return win.__RW;
 }
 
-// Seeds a minimal __RW (as rw_core.js's real run would produce) plus an empty #rw-panel/#rw-list
-// — rw_core.js itself is vendored, unmodified, sibling-repo-tested code; this harness tests only
-// rw_labelmgr.js's own source, treating rw_core.js's contract as a given precondition.
+// Prepares a window for loadModule() — no pre-built #rw-panel/#rw-list, no pre-seeded __RW.
+// rw_labelmgr.js is now fully self-contained (own window.__RW bootstrap, own #rw-lbl-panel — see
+// its own "own floating window" comment for why), so nothing here needs to simulate a separate
+// core/bootstrap file's contract anymore. Name kept for the ~150 existing call sites; the body
+// now only wires up ancillary window plumbing other code paths still rely on.
 function seedCore(win){
-  const panel = win.document.createElement('div');
-  panel.id = 'rw-panel';
-  const list = win.document.createElement('div');
-  list.id = 'rw-list';
-  panel.appendChild(list);
-  win.document.body.appendChild(panel);
-  // _cmdOwnsPanelPosition: true matches rw_core.js's real behavior whenever it builds a fresh
-  // #rw-panel (the exact scenario this stub simulates) — see rw_core.js's own comment on why
-  // only the tool that actually built the overlay owns positioning it.
-  win.__RW = { vcore: true, enabled: true, _cmdOwnsPanelPosition: true, _commitStatus(msg){ win.__RW._lastStatus = msg; } };
   win.window = win; // some code paths read window.__RW explicitly
   win.document.defaultView = win;
   global.window = win; // module reads bare `window` too, but sandbox already injects it directly
@@ -360,11 +352,14 @@ async function main(){
     ok(!!win.document.getElementById('rw-lbl-root'), '4a: panel root is built on load');
     ok(!!win.document.getElementById('rw-lbl-group-list'), '4b: group list container exists');
     RW._lblBuildPanel();
-    ok(win.document.body._children.filter((c) => c.id === 'rw-panel').length === 1, '4c: RW._lblBuildPanel is idempotent (safe to call twice, no duplicate root)');
+    ok(win.document.body._children.filter((c) => c.id === 'rw-lbl-panel').length === 1, '4c: RW._lblBuildPanel is idempotent (safe to call twice, no duplicate root)');
 
-    // rw_core.js's panel starts position:fixed with no top/left/right/bottom, which resolves
-    // to the element's "static position" — confirmed live to land fully off-screen.
-    const panel = win.document.getElementById('rw-panel');
+    // The panel is this add-on's own top-level window, built by this file itself (not a
+    // separately-loaded core module) and given an explicit fixed position outright — no
+    // "static position" fallback risk (a real host page confirmed one landing fully off-screen
+    // when nothing ever set an explicit offset) since nothing else can ever have gotten there first.
+    const panel = win.document.getElementById('rw-lbl-panel');
+    ok(!!panel && panel._parent === win.document.body, '4g0: the panel is its own top-level element, appended directly to document.body');
     ok(!!panel.style.top && !!panel.style.right, '4g: the panel is given an explicit fixed position rather than being left to fall back to its static position');
 
     // X2 has only 1 entry (<= default RW._lblMinGroupSize of 2) — hidden until "show singles".
@@ -441,7 +436,7 @@ async function main(){
     // template mode with no selection reports a status rather than throwing
     templateText.selectionStart = 3; templateText.selectionEnd = 3;
     RW._lblRunPreview(group);
-    ok(win.__RW._lastStatus.indexOf('select a run of text') !== -1, '6g: an empty template selection reports a clear status message');
+    ok(win.document.getElementById('rw-lbl-status').innerText.indexOf('select a run of text') !== -1, '6g: an empty template selection reports a clear status message');
   }
 
   /* ===== 7. Preview rendering + apply respects per-row opt-out ===== */
@@ -545,7 +540,7 @@ async function main(){
     ok(RW._lblUndoStack.length === 0, '9e: undo pops the batch off the stack');
 
     await RW.undoLastLabelBatch();
-    ok(win.__RW._lastStatus === 'nothing to undo', '9f: undoing an empty stack reports a clear status, not a crash');
+    ok(win.document.getElementById('rw-lbl-status').innerText === 'nothing to undo', '9f: undoing an empty stack reports a clear status, not a crash');
   }
 
   // Partial failure: one item's label doesn't exist.
@@ -596,7 +591,7 @@ async function main(){
     ok(win.annotationState.labels.find((l) => l.id === 'b').description === '2', '9k: the refused batch never touched its target label');
   }
 
-  /* ===== 10. Panel styling + dragging ===== */
+  /* ===== 10. Panel styling, collapse, and dragging ===== */
   {
     // Style injection.
     {
@@ -606,40 +601,61 @@ async function main(){
       const styleTag = win.document.getElementById('rw-lbl-style');
       ok(!!styleTag, '10a: a <style> tag is injected on load');
       ok(win.document.head._children.indexOf(styleTag) !== -1, '10b: the style tag lands in document.head');
-      ok(styleTag.textContent.indexOf('#rw-panel') !== -1 && styleTag.textContent.indexOf('background:#000') !== -1,
-        '10c: the stylesheet targets #rw-panel fields with a dark background');
+      ok(styleTag.textContent.indexOf('#rw-lbl-panel') !== -1 && styleTag.textContent.indexOf('background:#000') !== -1,
+        '10c: the stylesheet targets #rw-lbl-panel fields with a dark background');
       RW._lblBuildPanel(); // idempotent re-call
       ok(win.document.head._children.filter((c) => c.id === 'rw-lbl-style').length === 1,
         '10d: re-running RW._lblBuildPanel never duplicates the style tag');
     }
 
-    // Header presence/shape.
+    // Header presence/shape — no ownership guards anymore (own panel, nothing else can own it).
     {
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
       ok(!!header, '10e: a header strip is inserted');
       ok(panel.firstChild === header, '10f: the header is the panel\'s first child');
       ok(header.style.cssText.indexOf('cursor:move') !== -1, '10g: the header is styled as a grab handle');
     }
 
-    // Ownership guards — no header/drag when this tool doesn't own the panel's position.
+    // Collapse/expand: the caret toggles #rw-lbl-body's visibility and its own glyph/title.
     {
       const win = seedCore(makeStubWindow().win);
-      win.__RW._cmdOwnsPanelPosition = false;
       win.annotationState = { labels: [] };
-      loadModule(win);
-      ok(!win.document.getElementById('rw-lbl-header'), '10h: no header when _cmdOwnsPanelPosition is false');
+      const RW = loadModule(win);
+      const body = win.document.getElementById('rw-lbl-body');
+      const caret = win.document.getElementById('rw-lbl-collapse');
+      ok(RW._lblPanelExpanded === true, '10h: the panel starts expanded');
+      ok(body.style.display !== 'none', '10i: the body is visible by default');
+      caret._fire('click', {});
+      ok(RW._lblPanelExpanded === false, '10j: clicking the caret collapses the panel');
+      ok(body.style.display === 'none', '10k: collapsing hides #rw-lbl-body');
+      ok(caret.innerHTML === '&#9654;', '10l: the caret glyph flips to the collapsed (▶) form');
+      caret._fire('click', {});
+      ok(RW._lblPanelExpanded === true && body.style.display !== 'none' && caret.innerHTML === '&#9660;',
+        '10m: clicking the caret again re-expands, restoring the body and the ▼ glyph');
+      RW._lblSetPanelExpanded(false);
+      ok(RW._lblPanelExpanded === false && body.style.display === 'none',
+        '10n: RW._lblSetPanelExpanded is callable directly, not only via the caret click');
     }
+
+    // Clicking the caret (a plain press+release, no movement) must never be treated as a drag,
+    // even though it sits inside the same draggable header strip.
     {
       const win = seedCore(makeStubWindow().win);
-      const collapse = win.document.createElement('button'); collapse.id = 'rw-collapse';
-      win.document.body.appendChild(collapse);
       win.annotationState = { labels: [] };
-      loadModule(win);
-      ok(!win.document.getElementById('rw-lbl-header'), '10i: no header when rw_panelux.js already owns the panel (#rw-collapse present)');
+      const RW = loadModule(win);
+      const panel = win.document.getElementById('rw-lbl-panel');
+      const caret = win.document.getElementById('rw-lbl-collapse');
+      panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
+      panel._fire('pointerdown', { clientX: 10, clientY: 10, button: 0, target: caret, pointerId: 50 });
+      win.document._fire('pointerup', { clientX: 10, clientY: 10 });
+      caret._fire('click', {});
+      ok(RW._lblPanelUserMoved === false, '10o: a click on the caret is never treated as a drag');
+      ok(!panel.style.left, '10p: the panel never moves from a click on the caret');
+      ok(RW._lblPanelExpanded === false, '10q: the caret\'s own click handler still fires normally alongside the header\'s drag-arming');
     }
 
     // Sub-threshold press+release is a click, never a drag.
@@ -647,29 +663,29 @@ async function main(){
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
       panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
       panel._fire('pointerdown', { clientX: 10, clientY: 10, button: 0, target: header, pointerId: 1 });
       win.document._fire('pointermove', { clientX: 11, clientY: 11, buttons: 1 }); // dx+dy=2, threshold is 3
       win.document._fire('pointerup', { clientX: 11, clientY: 11 });
-      ok(RW._lblPanelUserMoved === false, '10j: a sub-threshold press+release is never treated as a drag');
-      ok(!panel.style.left, '10k: the panel\'s position is never touched by a sub-threshold press');
+      ok(RW._lblPanelUserMoved === false, '10r: a sub-threshold press+release is never treated as a drag');
+      ok(!panel.style.left, '10s: the panel\'s position is never touched by a sub-threshold press');
     }
 
-    // A press outside the header (e.g. on #rw-list) never starts a drag.
+    // A press outside the header (e.g. on #rw-lbl-group-list) never starts a drag.
     {
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
-      const list = win.document.getElementById('rw-list');
+      const panel = win.document.getElementById('rw-lbl-panel');
+      const groupList = win.document.getElementById('rw-lbl-group-list');
       panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
-      panel._fire('pointerdown', { clientX: 10, clientY: 10, button: 0, target: list, pointerId: 2 });
+      panel._fire('pointerdown', { clientX: 10, clientY: 10, button: 0, target: groupList, pointerId: 2 });
       win.document._fire('pointermove', { clientX: 400, clientY: 400, buttons: 1 });
       win.document._fire('pointerup', { clientX: 400, clientY: 400 });
-      ok(RW._lblPanelUserMoved === false, '10l: pressing on #rw-list (not the header) never starts a drag');
-      ok(!panel.style.left, '10m: the panel never moves from a press outside the header');
+      ok(RW._lblPanelUserMoved === false, '10t: pressing on #rw-lbl-group-list (not the header) never starts a drag');
+      ok(!panel.style.left, '10u: the panel never moves from a press outside the header');
     }
 
     // A real drag past the threshold converts right-anchoring to left/top and moves by the delta.
@@ -677,16 +693,16 @@ async function main(){
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
-      panel.style.right = '12px'; panel.style.top = '12px'; // the real starting anchor from ensurePanelPositioned()
+      panel.style.right = '12px'; panel.style.top = '12px'; // the real starting anchor from ensurePanel()
       panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
       panel._fire('pointerdown', { clientX: 550, clientY: 120, button: 0, target: header, pointerId: 3 });
       win.document._fire('pointermove', { clientX: 560, clientY: 130, buttons: 1 }); // dx=10, dy=10
       ok(panel.style.left === '510px' && panel.style.top === '110px' && panel.style.right === 'auto',
-        '10n: crossing the drag threshold converts right-anchoring to left/top and moves by the pointer delta');
+        '10v: crossing the drag threshold converts right-anchoring to left/top and moves by the pointer delta');
       win.document._fire('pointerup', { clientX: 560, clientY: 130 });
-      ok(RW._lblPanelUserMoved === true, '10o: releasing after a real drag marks the panel as user-moved');
+      ok(RW._lblPanelUserMoved === true, '10w: releasing after a real drag marks the panel as user-moved');
     }
 
     // Clamping at both extremes of the viewport.
@@ -694,25 +710,25 @@ async function main(){
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
       panel.getBoundingClientRect = () => ({ left: 10, top: 10, width: 300, height: 200 });
       panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 4 });
       win.document._fire('pointermove', { clientX: 5000, clientY: 5000, buttons: 1 });
       // innerWidth 1200, innerHeight 800 (stub defaults) -> maxLeft 900, maxTop 600.
-      ok(panel.style.left === '900px' && panel.style.top === '600px', '10p: dragging far past the bottom-right clamps to the viewport edge');
+      ok(panel.style.left === '900px' && panel.style.top === '600px', '10x: dragging far past the bottom-right clamps to the viewport edge');
       win.document._fire('pointerup', { clientX: 5000, clientY: 5000 });
     }
     {
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
       panel.getBoundingClientRect = () => ({ left: 500, top: 500, width: 300, height: 200 });
       panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 5 });
       win.document._fire('pointermove', { clientX: -5000, clientY: -5000, buttons: 1 });
-      ok(panel.style.left === '0px' && panel.style.top === '0px', '10q: dragging far past the top-left clamps to the viewport edge');
+      ok(panel.style.left === '0px' && panel.style.top === '0px', '10y: dragging far past the top-left clamps to the viewport edge');
       win.document._fire('pointerup', { clientX: -5000, clientY: -5000 });
     }
 
@@ -734,13 +750,13 @@ async function main(){
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
       startRealDrag(win, panel, header, 100 + i);
       t.fire(win);
       const settledLeft = panel.style.left;
       win.document._fire('pointermove', { clientX: 900, clientY: 900, buttons: 1 });
-      ok(panel.style.left === settledLeft, '10r-' + t.name + ': a move after ' + t.name + ' is ignored, drag stays ended');
+      ok(panel.style.left === settledLeft, '10z-' + t.name + ': a move after ' + t.name + ' is ignored, drag stays ended');
     });
 
     // The subordinate disable flag turns the whole feature off.
@@ -749,13 +765,13 @@ async function main(){
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
       RW._lblPanelDrag = false;
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
       panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
       panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 6 });
       win.document._fire('pointermove', { clientX: 200, clientY: 200, buttons: 1 });
       win.document._fire('pointerup', { clientX: 200, clientY: 200 });
-      ok(!panel.style.left && RW._lblPanelUserMoved === false, '10s: RW._lblPanelDrag = false disables dragging entirely');
+      ok(!panel.style.left && RW._lblPanelUserMoved === false, '10aa: RW._lblPanelDrag = false disables dragging entirely');
     }
 
     // RW._lblResetPanel() restores the default top-right anchor.
@@ -763,7 +779,7 @@ async function main(){
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
       panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
       panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 7 });
@@ -772,7 +788,7 @@ async function main(){
       ok(RW._lblPanelUserMoved === true, 'precondition: panel was dragged before reset');
       RW._lblResetPanel();
       ok(RW._lblPanelUserMoved === false && panel.style.top === '12px' && panel.style.right === '12px',
-        '10t: RW._lblResetPanel() clears the moved flag and re-pins top-right');
+        '10ab: RW._lblResetPanel() clears the moved flag and re-pins top-right');
     }
 
     // A window resize clamps a dragged (but not yet moved) panel back on-screen.
@@ -780,7 +796,7 @@ async function main(){
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       const header = win.document.getElementById('rw-lbl-header');
       panel.getBoundingClientRect = () => ({ left: 500, top: 100, width: 300, height: 200 });
       panel._fire('pointerdown', { clientX: 0, clientY: 0, button: 0, target: header, pointerId: 8 });
@@ -790,7 +806,7 @@ async function main(){
       panel.getBoundingClientRect = () => ({ left: 1150, top: -50, width: 300, height: 200 });
       win._fire('resize', {});
       ok(panel.style.left === '900px' && panel.style.top === '0px',
-        '10u: a resize clamps a previously-dragged panel back fully on-screen');
+        '10ac: a resize clamps a previously-dragged panel back fully on-screen');
     }
 
     // Resize never touches a panel that was never dragged (still on its default anchor).
@@ -798,9 +814,9 @@ async function main(){
       const win = seedCore(makeStubWindow().win);
       win.annotationState = { labels: [] };
       const RW = loadModule(win);
-      const panel = win.document.getElementById('rw-panel');
+      const panel = win.document.getElementById('rw-lbl-panel');
       win._fire('resize', {});
-      ok(!panel.style.left, '10v: resize never writes a pixel-left position onto a panel still on its default anchor');
+      ok(!panel.style.left, '10ad: resize never writes a pixel-left position onto a panel still on its default anchor');
     }
   }
 
@@ -839,7 +855,7 @@ async function main(){
 
       ok(RW._lblLastProposals === null, '11b: reconfiguring any field after Preview invalidates it — the stale "test" overwrite is gone');
       RW._lblRunApply();
-      ok(win.__RW._lastStatus === 'run Preview first', '11c: Apply refuses to run on a stale/absent preview instead of committing it');
+      ok(win.document.getElementById('rw-lbl-status').innerText === 'run Preview first', '11c: Apply refuses to run on a stale/absent preview instead of committing it');
       ok(win.annotationState.labels[0].description === 'code number', '11d: the label is never touched — this is the load-bearing regression guard for the live bug');
 
       // Running Preview again now correctly proposes the partial replace, not a full overwrite.
@@ -929,9 +945,9 @@ async function main(){
       win.annotationState = { labels: [ makeLabel('a', 'W1', 'aa'), makeLabel('b', 'W1', 'bb') ] };
       const RW = loadModule(win);
       RW._lblOpenGroup('W1');
-      win.__RW._lastStatus = undefined;
+      const statusBefore = win.document.getElementById('rw-lbl-status').innerText;
       win.document.getElementById('rw-lbl-find')._fire('input', {});
-      ok(win.__RW._lastStatus === undefined, '11r: invalidating with no prior preview is a silent no-op');
+      ok(win.document.getElementById('rw-lbl-status').innerText === statusBefore, '11r: invalidating with no prior preview is a silent no-op');
     }
 
     // The preview list DOM is actually cleared, not just the data — otherwise a stale row stays
@@ -1197,6 +1213,69 @@ async function main(){
     let threw = false;
     try { RW2._lblRefreshGroups(); } catch (e) { threw = true; }
     ok(!threw, '16d: Refresh Groups with no group open is a safe no-op beyond re-rendering the group list');
+  }
+
+  /* ===== 17. Cross-tool independence — the actual reported bug ===== */
+  // Reported live: when boon-command-line's own loader had already run, this add-on's UI
+  // visually attached itself as a row underneath boon-command-line's own command bar, because
+  // both tools mounted into the one shared #rw-panel/#rw-list. Fixed by giving this add-on its
+  // own #rw-lbl-panel, touched by nothing else. These tests simulate boon-command-line's real
+  // DOM shape (#rw-panel, its #rw-collapse header caret, a #rw-cmd-row command bar) in both
+  // possible load orders and confirm neither tool's DOM is ever touched by the other.
+  {
+    // boon-command-line loaded FIRST.
+    {
+      const win = seedCore(makeStubWindow().win);
+      const cmdPanel = win.document.createElement('div'); cmdPanel.id = 'rw-panel';
+      const cmdCollapse = win.document.createElement('span'); cmdCollapse.id = 'rw-collapse';
+      const cmdRow = win.document.createElement('div'); cmdRow.id = 'rw-cmd-row';
+      cmdPanel.appendChild(cmdCollapse);
+      cmdPanel.appendChild(cmdRow);
+      win.document.body.appendChild(cmdPanel);
+      const cmdPanelChildCountBefore = cmdPanel._children.length;
+
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'x') ] };
+      loadModule(win);
+
+      const lblPanel = win.document.getElementById('rw-lbl-panel');
+      ok(!!lblPanel, '17a: this add-on\'s own panel is still built when boon-command-line\'s #rw-panel already exists');
+      ok(lblPanel !== cmdPanel, '17b: the two panels are genuinely different elements, not the same shared one');
+      ok(lblPanel._parent === win.document.body, '17c: this add-on\'s panel is its own top-level child of document.body, not nested inside #rw-panel');
+      ok(cmdPanel._children.length === cmdPanelChildCountBefore, '17d: boon-command-line\'s own #rw-panel is never appended into — no row gets added underneath its command bar');
+      ok(win.document.getElementById('rw-lbl-root')._parent !== cmdPanel && win.document.getElementById('rw-lbl-root')._parent !== cmdRow,
+        '17e: this add-on\'s content never lands inside boon-command-line\'s panel or command-bar row');
+      // The reverse holds too: this add-on never disturbs boon-command-line's own elements.
+      ok(win.document.getElementById('rw-collapse') === cmdCollapse, '17f: boon-command-line\'s own #rw-collapse caret is untouched (this add-on\'s is #rw-lbl-collapse, a different id)');
+      ok(win.document.getElementById('rw-lbl-collapse') !== cmdCollapse, '17g: the two collapse carets are distinct elements under distinct ids');
+    }
+
+    // boon-command-line loaded SECOND (this add-on already built its panel first).
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'x') ] };
+      const RW = loadModule(win);
+      const lblPanel = win.document.getElementById('rw-lbl-panel');
+      const lblHeader = win.document.getElementById('rw-lbl-header');
+      ok(!!lblPanel && !!lblHeader, 'precondition: this add-on\'s panel/header exist before the other tool loads');
+
+      // Simulate boon-command-line's rw_core.js running now, building its own #rw-panel fresh.
+      const cmdPanel = win.document.createElement('div'); cmdPanel.id = 'rw-panel';
+      win.document.body.appendChild(cmdPanel);
+
+      ok(win.document.getElementById('rw-lbl-panel') === lblPanel, '17h: this add-on\'s panel is unaffected by a #rw-panel appearing afterward');
+      ok(win.document.getElementById('rw-lbl-header') === lblHeader, '17i: this add-on\'s header is unaffected by a #rw-panel appearing afterward');
+      ok(RW._lblGroups().length === 1, '17j: this add-on keeps working normally regardless of what mounts afterward');
+    }
+
+    // Neither tool loaded at all — this add-on still works completely standalone (mirrors
+    // boon-ocr's own "works entirely alone" convention).
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'x') ] };
+      const RW = loadModule(win);
+      ok(!!win.document.getElementById('rw-lbl-panel'), '17k: this add-on builds its own panel with no other RW-family tool present at all');
+      ok(RW._lblGroups().length === 1, '17l: normal operation with no other tool present');
+    }
   }
 
   console.log(pass + ' passed, ' + fail + ' failed');
