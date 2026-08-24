@@ -179,6 +179,37 @@ function makeLabel(id, code, description, extra){
   return Object.assign({ id, code, description }, extra || {});
 }
 
+function makeAnnotation(id, labels, extra){
+  return Object.assign({ id, labels: labels || [] }, extra || {});
+}
+
+// Fakes the real window.session bridge that RW._lblAttachOne / RW._lblDetachOne call into —
+// see CLAUDE.md's "annotation-label attach" investigation round. Live-confirmed properties:
+// syncAnnLabelData, syncAnnotationData, renderAnnotations (all functions), editHistory (an
+// object with .push), modifiedAnnotations (a real Set), and state === win.annotationState by
+// identity. This stub validates RW's OWN driving logic (finds the annotation, pushes the ref,
+// calls these exact primitives, builds the history entry, marks modified) — it does not
+// reimplement the host's real syncAnnLabelData/syncAnnotationData bodies, since those aren't
+// what this add-on's own correctness depends on; it depends on calling them.
+function makeFakeSessionBridge(win){
+  win.session = {
+    state: win.annotationState,
+    syncAnnLabelData(ann){
+      win._syncAnnLabelDataCalls = (win._syncAnnLabelDataCalls || 0) + 1;
+      if (ann && ann._data) ann._data.label_ids = (ann.labels || []).map((l) => String(l.id));
+    },
+    syncAnnotationData(ann){
+      win._syncAnnotationDataCalls = (win._syncAnnotationDataCalls || 0) + 1;
+    },
+    renderAnnotations(){
+      win._renderCount = (win._renderCount || 0) + 1;
+    },
+    editHistory: { log: [], push(entry){ this.log.push(entry); } },
+    modifiedAnnotations: new Set(),
+  };
+  return win.session;
+}
+
 // Builds a fake host: annotationState.labels + a label-modal DOM stand-in (title/code/
 // description/submit-btn) + editLabelCode + the submit button's click listener that mutates
 // the catalog exactly like the real handleLabelCreate's edit branch does. This validates
@@ -912,6 +943,260 @@ async function main(){
       win.document.getElementById('rw-lbl-find')._fire('input', {});
       ok(list._children.length === 0, '11s: invalidation also clears the rendered preview list, not only RW._lblLastProposals');
     }
+  }
+
+  /* ===== 12. RW._lblAnnotationsForCode / RW._lblComputeAttachPlan (pure) ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = {
+      labels: [
+        makeLabel('A1', 'D3-S5.01', 'first'),
+        makeLabel('A2', 'D3-S5.01', 'second'),
+        makeLabel('X9', 'D3-S5.01', 'deleted one', { _deleted: true }),
+        makeLabel('B1', 'MW1', 'target label'),
+      ],
+      annotations: [
+        makeAnnotation('ann1', [{ id: 'A1', code: 'D3-S5.01' }]),
+        makeAnnotation('ann2', [{ id: 'A2', code: 'D3-S5.01' }]),
+        makeAnnotation('ann3', [{ id: 'X9', code: 'D3-S5.01' }]),                                    // only via a deleted label
+        makeAnnotation('ann4', [{ id: 'A1', code: 'D3-S5.01' }, { id: 'A2', code: 'D3-S5.01' }]),     // two refs, same code
+        makeAnnotation('ann5', [{ id: 'B1', code: 'MW1' }]),                                          // unrelated code
+        makeAnnotation('ann6', [{ id: 'A1', code: 'D3-S5.01' }], { _deleted: true }),                 // deleted annotation
+      ],
+    };
+    const RW = loadModule(win);
+
+    const entries = RW._lblAnnotationsForCode('D3-S5.01');
+    const ids = entries.map((e) => e.annotationId).sort();
+    ok(ids.join(',') === 'ann1,ann2,ann4', '12a: annotations found by code, excluding a ref-only-via-deleted-label match and a deleted annotation');
+
+    const ann4Entry = entries.find((e) => e.annotationId === 'ann4');
+    ok(ann4Entry.viaLabelIds.length === 2, '12b: an annotation carrying two same-code refs reports both');
+
+    const filtered = RW._lblAnnotationsForCode('D3-S5.01', new Set(['A1']));
+    ok(filtered.map((e) => e.annotationId).sort().join(',') === 'ann1,ann4', '12c: labelIdFilter narrows to annotations reachable via one of the given entry ids');
+
+    const empty = RW._lblAnnotationsForCode('NOPE');
+    ok(empty.length === 0, '12d: an unmatched code returns an empty array, not a crash');
+
+    const plan = RW._lblComputeAttachPlan(entries, { id: 'B1', code: 'MW1' });
+    ok(plan.every((p) => p.matched && p.changed), '12e: attach plan proposes adding the target to every annotation lacking it');
+
+    const already = RW._lblComputeAttachPlan(
+      [{ annotationId: 'ann5', annotation: win.annotationState.annotations.find((a) => a.id === 'ann5') }],
+      { id: 'B1', code: 'MW1' }
+    );
+    ok(already[0].matched && !already[0].changed, '12f: an annotation already carrying the target label is matched but not changed');
+
+    // A missing/non-array annotations key is tolerated, not a crash — mirrors RW._lblGroups'
+    // own tolerance of a missing annotationState.labels.
+    win.annotationState.annotations = undefined;
+    ok(RW._lblAnnotationsForCode('D3-S5.01').length === 0, '12g: a missing annotationState.annotations is tolerated, returns []');
+  }
+
+  /* ===== 13. Attach mode — preview, apply via the window.session bridge, undo, cross-routing guard ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = {
+      labels: [
+        makeLabel('A1', 'D3-S5.01', 'first'),
+        makeLabel('A2', 'D3-S5.01', 'second'),
+        makeLabel('B1', 'MW1', 'target label'),
+      ],
+      annotations: [
+        makeAnnotation('ann1', [{ id: 'A1', code: 'D3-S5.01' }]),
+        makeAnnotation('ann2', [{ id: 'A2', code: 'D3-S5.01' }]),
+        makeAnnotation('ann3', [{ id: 'A1', code: 'D3-S5.01' }, { id: 'B1', code: 'MW1' }]), // already has target
+      ],
+    };
+    const RW = loadModule(win);
+    RW._lblSubmitDelayMs = 5;
+    const bridge = makeFakeSessionBridge(win);
+    RW._lblOpenGroup('D3-S5.01');
+    let group = RW._lblGroups().find((g) => g.code === 'D3-S5.01');
+
+    win.document.getElementById('rw-lbl-mode').value = 'attach';
+    win.document.getElementById('rw-lbl-attach-existing').value = 'B1';
+    RW._lblRunPreview(group);
+
+    ok(RW._lblLastProposalKind === 'attach', '13a: preview under attach mode is tagged with the attach kind');
+    ok(!!win.document.getElementById('rw-lbl-annapply-ann1') && !!win.document.getElementById('rw-lbl-annapply-ann2'), '13b: a checked-by-default checkbox is rendered for each annotation lacking the target label');
+    ok(!win.document.getElementById('rw-lbl-annapply-ann3'), '13c: an annotation already carrying the target label gets no checkbox (nothing to opt into)');
+
+    // Opt annotation 2 out before applying.
+    win.document.getElementById('rw-lbl-annapply-ann2').checked = false;
+    RW._lblRunApply();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const ann1 = win.annotationState.annotations.find((a) => a.id === 'ann1');
+    const ann2 = win.annotationState.annotations.find((a) => a.id === 'ann2');
+    ok(ann1.labels.some((l) => l.id === 'B1'), '13d: the still-checked annotation gets the target label attached');
+    ok(!ann2.labels.some((l) => l.id === 'B1'), '13e: the opted-out annotation is left untouched');
+    ok(bridge.modifiedAnnotations.has('ann1') && !bridge.modifiedAnnotations.has('ann2'), '13f: only the actually-attached annotation is marked modified via the real bridge');
+    ok(bridge.editHistory.log.some((e) => e.type === 'assign_label' && e.targetId === 'ann1'), '13g: a real assign_label history entry is pushed through window.session.editHistory');
+    ok(win._renderCount > 0, '13h: window.session.renderAnnotations is called after the batch');
+
+    ok(RW._lblUndoStack[RW._lblUndoStack.length - 1].kind === 'attach', '13i: the undo stack records this as an attach-kind batch');
+    await RW.undoLastLabelBatch();
+    ok(!ann1.labels.some((l) => l.id === 'B1'), '13j: undo detaches exactly what was attached');
+    ok(ann1.labels.some((l) => l.id === 'A1'), "13k: undo leaves the annotation's other, pre-existing labels alone");
+
+    // Cross-routing guard: an attach preview must never be fed to RW.lblCommitBatch.
+    RW._lblOpenGroup('D3-S5.01');
+    group = RW._lblGroups().find((g) => g.code === 'D3-S5.01');
+    win.document.getElementById('rw-lbl-mode').value = 'attach';
+    win.document.getElementById('rw-lbl-attach-existing').value = 'B1';
+    RW._lblRunPreview(group);
+    let attachBatchCalled = false, commitBatchCalled = false;
+    const realAttachBatch = RW.lblAttachBatch, realCommitBatch = RW.lblCommitBatch;
+    RW.lblAttachBatch = async (items) => { attachBatchCalled = true; return realAttachBatch(items); };
+    RW.lblCommitBatch = async (items) => { commitBatchCalled = true; return realCommitBatch(items); };
+    RW._lblRunApply();
+    await new Promise((r) => setTimeout(r, 30));
+    ok(attachBatchCalled && !commitBatchCalled, '13l: an attach preview routes to lblAttachBatch, never lblCommitBatch');
+    RW.lblAttachBatch = realAttachBatch; RW.lblCommitBatch = realCommitBatch;
+
+    // Invalidation: the attach-target select is a new control that changes what a proposal
+    // would be, so per CLAUDE.md's stale-preview invariant it must invalidate too.
+    RW._lblOpenGroup('D3-S5.01');
+    group = RW._lblGroups().find((g) => g.code === 'D3-S5.01');
+    win.document.getElementById('rw-lbl-mode').value = 'attach';
+    win.document.getElementById('rw-lbl-attach-existing').value = 'B1';
+    RW._lblRunPreview(group);
+    ok(!!RW._lblLastProposals, 'precondition: a preview exists');
+    win.document.getElementById('rw-lbl-attach-existing')._fire('change', {});
+    ok(RW._lblLastProposals === null, '13m: changing the attach-target select invalidates the preview');
+    ok(RW._lblLastAttachTarget === null, '13n: invalidation also clears the resolved attach target');
+  }
+
+  /* ===== 14. RW._lblAttachOne / RW._lblDetachOne — every status path ===== */
+  {
+    // no-bridge: window.session was never set up this session.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('B1', 'MW1', 'x') ], annotations: [ makeAnnotation('ann1', []) ] };
+      const RW = loadModule(win);
+      ok(RW._lblAttachOne('ann1', 'B1', 'MW1', 'b1') === 'no-bridge', '14a: a missing window.session bridge reports "no-bridge", never throws');
+      ok(RW._lblDetachOne('ann1', 'B1', 'b1') === 'no-bridge', '14b: the same guard applies to detach');
+    }
+    // ann-not-found / already, with a real bridge present.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('B1', 'MW1', 'x') ], annotations: [ makeAnnotation('ann1', [{ id: 'B1', code: 'MW1' }]) ] };
+      const RW = loadModule(win);
+      makeFakeSessionBridge(win);
+      ok(RW._lblAttachOne('missing', 'B1', 'MW1') === 'ann-not-found', '14c: attaching to a nonexistent annotation id reports ann-not-found');
+      ok(RW._lblAttachOne('ann1', 'B1', 'MW1') === 'already', '14d: attaching a label the annotation already carries reports "already"');
+      ok(win.annotationState.annotations[0].labels.length === 1, '14e: the "already" case never pushes a duplicate ref');
+      ok(RW._lblDetachOne('missing', 'B1') === 'ann-not-found', '14f: detaching from a nonexistent annotation reports ann-not-found');
+    }
+    // not-present: detaching a label the annotation never had.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('B1', 'MW1', 'x') ], annotations: [ makeAnnotation('ann1', []) ] };
+      const RW = loadModule(win);
+      makeFakeSessionBridge(win);
+      ok(RW._lblDetachOne('ann1', 'B1') === 'not-present', '14g: detaching a label the annotation never had reports "not-present"');
+    }
+  }
+
+  /* ===== 15. RW.lblAttachBatch — partial failure, abort, concurrency guard (mirrors section 9) ===== */
+  {
+    // Partial failure: one item's annotation doesn't exist.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = {
+        labels: [ makeLabel('B1', 'MW1', 'x') ],
+        annotations: [ makeAnnotation('a1', []), makeAnnotation('a2', []) ],
+      };
+      const RW = loadModule(win);
+      makeFakeSessionBridge(win);
+      const r = await RW.lblAttachBatch([
+        { annotationId: 'a1', labelId: 'B1', code: 'MW1' },
+        { annotationId: 'missing', labelId: 'B1', code: 'MW1' },
+        { annotationId: 'a2', labelId: 'B1', code: 'MW1' },
+      ]);
+      ok(r.done === 2 && r.failed === 1, '15a: a batch with one missing annotation still attaches the other two');
+      ok(RW._lblUndoStack[RW._lblUndoStack.length - 1].items.length === 2, '15b: only the successful attaches are recorded for undo');
+    }
+    // Abort mid-batch.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = {
+        labels: [ makeLabel('B1', 'MW1', 'x') ],
+        annotations: [ makeAnnotation('a1', []), makeAnnotation('a2', []), makeAnnotation('a3', []), makeAnnotation('a4', []) ],
+      };
+      const RW = loadModule(win);
+      makeFakeSessionBridge(win);
+      RW._lblSubmitDelayMs = 5;
+      const p = RW.lblAttachBatch([
+        { annotationId: 'a1', labelId: 'B1', code: 'MW1' }, { annotationId: 'a2', labelId: 'B1', code: 'MW1' },
+        { annotationId: 'a3', labelId: 'B1', code: 'MW1' }, { annotationId: 'a4', labelId: 'B1', code: 'MW1' },
+      ]);
+      await new Promise((r) => setTimeout(r, 3));
+      RW._lblCommitAbort = true;
+      const r = await p;
+      ok(r.done < 4, '15c: setting the abort flag mid-attach-batch stops before every item runs');
+    }
+    // Concurrency guard — shares RW._lblCommitting with the label-edit path.
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = {
+        labels: [ makeLabel('B1', 'MW1', 'x') ],
+        annotations: [ makeAnnotation('a1', []), makeAnnotation('a2', []) ],
+      };
+      const RW = loadModule(win);
+      makeFakeSessionBridge(win);
+      RW._lblSubmitDelayMs = 20;
+      const p1 = RW.lblAttachBatch([{ annotationId: 'a1', labelId: 'B1', code: 'MW1' }]);
+      const r2 = await RW.lblAttachBatch([{ annotationId: 'a2', labelId: 'B1', code: 'MW1' }]);
+      ok(r2 === undefined, '15d: a concurrent attach batch call is refused while one is already running');
+      await p1;
+      ok(!win.annotationState.annotations.find((a) => a.id === 'a2').labels.some((l) => l.id === 'B1'), '15e: the refused batch never touched its target annotation');
+    }
+  }
+
+  /* ===== 16. RW._lblRefreshGroups — Refresh Groups must pick up a label created after the
+   * group was opened (the newly-created label wasn't appearing in the attach dropdown, a real
+   * reported bug, because RW._lblRenderGroups alone never rebuilds the open group's detail —
+   * see rw_labelmgr.js's own comment on RW._lblRefreshGroups) ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = {
+      labels: [
+        makeLabel('A1', 'D3-S5.01', 'first'),
+        makeLabel('A2', 'D3-S5.01', 'second'),
+      ],
+      annotations: [],
+    };
+    const RW = loadModule(win);
+    RW._lblOpenGroup('D3-S5.01');
+
+    // Switch to attach mode before the new label exists — this is the exact reported sequence:
+    // a user already mid-way through setting up an attach, who then goes and creates a new
+    // label via the app's own UI.
+    win.document.getElementById('rw-lbl-mode').value = 'attach';
+    win.document.getElementById('rw-lbl-mode')._fire('change', {});
+    const optionCodesBefore = win.document.getElementById('rw-lbl-attach-existing')._children.map((o) => o.innerText);
+    ok(!optionCodesBefore.some((t) => t.indexOf('NEW-CODE') === 0), 'precondition: the not-yet-created label is absent from the dropdown');
+
+    // Simulate the app's own "+ New Label" flow creating a fresh catalog entry mid-session.
+    win.annotationState.labels.push(makeLabel('NEW1', 'NEW-CODE', 'brand new'));
+
+    RW._lblRefreshGroups();
+
+    const optionCodesAfter = win.document.getElementById('rw-lbl-attach-existing')._children.map((o) => o.innerText);
+    ok(optionCodesAfter.some((t) => t.indexOf('NEW-CODE') === 0), '16a: Refresh Groups rebuilds the open group\'s attach dropdown, picking up a label created after it was opened');
+    ok(win.document.getElementById('rw-lbl-mode').value === 'attach', '16b: Refresh Groups preserves the previously selected mode across the rebuild');
+    ok(win.document.getElementById('rw-lbl-pane-attach').style.display !== 'none', '16c: the attach pane stays visible after refresh (mode-change re-synced the panes)');
+
+    // No group open yet — Refresh Groups must still just re-render the group list, not throw.
+    const win2 = seedCore(makeStubWindow().win);
+    win2.annotationState = { labels: [ makeLabel('a', 'W1', 'x'), makeLabel('b', 'W1', 'y') ], annotations: [] };
+    const RW2 = loadModule(win2);
+    let threw = false;
+    try { RW2._lblRefreshGroups(); } catch (e) { threw = true; }
+    ok(!threw, '16d: Refresh Groups with no group open is a safe no-op beyond re-rendering the group list');
   }
 
   console.log(pass + ' passed, ' + fail + ' failed');

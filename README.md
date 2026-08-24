@@ -10,7 +10,8 @@ same `MW1`), each with its own free-text description. The host app only ever let
 at a time through its own **Create/Edit Label** dialog. This add-on groups the label catalog by
 code and lets a whole group be batch-edited at once — either overwriting the whole field, a
 find & replace across the group, or a substring selected in one label applied to every other
-label in the group that contains it.
+label in the group that contains it. It can also do the reverse: apply a *different*,
+already-existing label to every annotation a group's labels are already sitting on.
 
 This repo is a standalone sibling to `boon-tagger-mask` (the Region Workbench), `boon-ocr`, and
 `boon-command-line` (all under `~/Projects/boon-projects/`) — no coupling to any of them.
@@ -57,7 +58,7 @@ Paste again after each page navigation — nothing here persists across a reload
   open it.
 - Every label in the group is selected by default; use **All**/**None** or a row's own checkbox
   to narrow the selection before editing.
-- Three edit modes, chosen from the dropdown:
+- Four modes, chosen from the dropdown:
   - **Whole-field set** — overwrite the code and/or description of every selected label with one
     typed value. Check "Set code" and/or "Set description" to choose which field(s) change.
   - **Find & Replace** — type a find/replace pair, with case-sensitivity, whole-word, and regex
@@ -67,18 +68,31 @@ Paste again after each page navigation — nothing here persists across a reload
     text in its description box with your mouse, type its replacement, then Preview. The exact
     substring you selected is replaced everywhere it appears across every other selected label
     in the group.
+  - **Apply another label to these annotations** — the reverse of the other three: instead of
+    editing this group's own text, pick a *different*, already-existing label and add it to
+    every annotation that carries one of this group's (checked) labels — i.e. "Label A sits on
+    10 annotations; add Label B to those same 10." Purely additive — Label A's own refs are left
+    alone, an annotation already carrying Label B is skipped. To apply a brand-new label instead
+    of an existing one, create it first via the app's own **+ New Label** (it needs a real drawn
+    box, which this add-on can't do for you), then **Refresh Groups** and pick it here.
 - **Preview** computes every proposed change without touching anything. Changed rows get their
-  own checkbox (checked by default) so you can opt any individual label out before applying;
-  unmatched/unchanged rows are shown, not applied. Editing any field, checkbox, mode, or
-  selection afterward clears the preview and requires clicking **Preview** again before **Apply**
-  can run — Apply always commits exactly what's currently shown, never an older computation.
-- **Apply** commits every checked, changed row — one at a time, through the app's own Create/Edit
-  Label dialog exactly as if you'd edited each by hand (see "How committing works" below). The
-  app's own success toast and a brief modal flash will appear once per label in the batch — this
-  is deliberate, not a bug; see **Boundaries**.
-- **Undo Last Batch** reverts the most recent Apply by re-submitting each label's prior values
-  through the same real form. This is in-memory, session-only undo — distinct from the app's own
-  Ctrl+Z.
+  own checkbox (checked by default) so you can opt any individual label/annotation out before
+  applying; unmatched/unchanged rows are shown, not applied. Editing any field, checkbox, mode,
+  or selection afterward clears the preview and requires clicking **Preview** again before
+  **Apply** can run — Apply always commits exactly what's currently shown, never an older
+  computation.
+- **Apply**, for the three text-edit modes, commits every checked, changed row one at a time
+  through the app's own Create/Edit Label dialog exactly as if you'd edited each by hand (see
+  "How committing works" below) — the app's own success toast and a brief modal flash will
+  appear once per label in the batch; this is deliberate, not a bug, see **Boundaries**. For
+  "Apply another label to these annotations", Apply instead writes each annotation's label list
+  directly through the app's own real `window.session` bridge (no modal, no flash — see
+  `CLAUDE.md` round 4) and reports each item's outcome on the status line.
+- **Undo Last Batch** reverts the most recent Apply. For the three text-edit modes this
+  re-submits each label's prior values through the same real form. For an attach batch it
+  removes exactly the label refs that batch added, through the same bridge — a real, symmetric
+  undo, not a resubmit. Either way this is in-memory, session-only undo — distinct from the
+  app's own Ctrl+Z.
 
 ### How committing works (read this if a batch reports failures)
 
@@ -96,12 +110,30 @@ closed once per label, and why the status line can report:
 - `no-fields` / `no-modal` — the app's own dialog structure changed in a way this add-on doesn't
   recognize. Report this rather than retrying.
 
+**"Apply another label to these annotations" commits differently** — see `CLAUDE.md` round 4.
+There's no modal to drive: it writes each annotation's `labels[]` directly, but only through the
+app's own confirmed-real `window.session` bridge (`syncAnnLabelData`, `syncAnnotationData`,
+`editHistory.push`, `modifiedAnnotations.add`, `renderAnnotations` — the exact same primitives
+the app's own bulk label-assign uses), never by guessing at the shape. Status can report:
+
+- `ok` — attached (or, on undo, detached) normally.
+- `already` — the annotation already carried the target label; treated as success, not a
+  failure.
+- `ann-not-found` — the annotation wasn't found (already deleted this session).
+- `no-bridge` — `window.session` or one of the properties this depends on isn't there this
+  session. Report this rather than retrying; it means the host app changed in a way this add-on
+  doesn't recognize.
+
 ## Boundaries
 
-- Nothing auto-submits beyond what driving the app's own dialog submit already does — the app's
-  own Save button is still the only thing that ever reaches the backend.
-- Page-scoped: reads and edits `annotationState.labels` on the current page only. No `fetch`/XHR
-  to any backend endpoint, ever.
+- Nothing auto-submits beyond what driving the app's own dialog submit, or its own real
+  `window.session` bridge, already does — the app's own Save button is still the only thing that
+  ever reaches the backend.
+- Page-scoped: reads and edits `annotationState.labels` and, for the attach mode,
+  `annotationState.annotations[].labels`, on the current page only. No `fetch`/XHR to any backend
+  endpoint, ever.
+- This add-on never creates a brand-new label — that needs a human-drawn canvas box even in the
+  app's own UI, with no headless equivalent. Attach mode only offers labels that already exist.
 - A batch visibly flashes the app's own dialog once per label — an explicit, accepted trade-off
   for guaranteed correctness over guessing at the app's internal bookkeeping. See `CLAUDE.md`
   round 8 for why hand-mutating the catalog directly was rejected.
