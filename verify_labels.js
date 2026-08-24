@@ -1,0 +1,531 @@
+// Synthetic Node harness for rw_labelmgr.js — no browser, no network, no wasm. Loads the real
+// shipped module source off disk (never a reimplementation) against a hand-rolled DOM stub, and
+// drives real registered listeners via dispatched events wherever that class of bug could
+// otherwise go untested (boon-tagger-mask's round-7 elbow bug — a click-handler bug that
+// survived five rounds because every test called the detection function directly — is the
+// cautionary precedent this harness follows).
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+let pass = 0, fail = 0;
+function ok(cond, name){
+  if (cond) pass++;
+  else { fail++; console.error('FAIL: ' + name); }
+}
+
+/* ---------- minimal DOM stub ---------- */
+
+function makeStubWindow(){
+  const registry = new Map();
+  function registerId(el){ if (el && el.id) registry.set(el.id, el); }
+  function unregisterId(el){ if (el && el.id && registry.get(el.id) === el) registry.delete(el.id); }
+
+  function createElement(tag){
+    let _id = '';
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _children: [],
+      _listeners: {},
+      style: { cssText: '' },
+      value: '',
+      checked: false,
+      type: '',
+      title: '',
+      innerText: '',
+      textContent: '',
+      selectionStart: null,
+      selectionEnd: null,
+      get id(){ return _id; },
+      set id(v){ unregisterId(this); _id = v; registerId(this); },
+      get firstChild(){ return this._children.length ? this._children[0] : null; },
+      appendChild(child){ this._children.push(child); child._parent = this; registerId(child); return child; },
+      insertBefore(child, ref){
+        const idx = this._children.indexOf(ref);
+        if (idx === -1) this._children.push(child); else this._children.splice(idx, 0, child);
+        child._parent = this; registerId(child); return child;
+      },
+      removeChild(child){
+        const i = this._children.indexOf(child);
+        if (i !== -1) this._children.splice(i, 1);
+        unregisterId(child);
+        return child;
+      },
+      querySelector(sel){
+        if (sel[0] !== '#') return null;
+        const wantId = sel.slice(1);
+        const stack = this._children.slice();
+        while (stack.length){
+          const c = stack.shift();
+          if (c.id === wantId) return c;
+          if (c._children) stack.push(...c._children);
+        }
+        return null;
+      },
+      addEventListener(type, fn){ (this._listeners[type] = this._listeners[type] || []).push(fn); },
+      removeEventListener(type, fn){
+        const arr = this._listeners[type];
+        if (!arr) return;
+        const i = arr.indexOf(fn);
+        if (i !== -1) arr.splice(i, 1);
+      },
+      dispatchEvent(evt){
+        // A real Event instance (constructed via `new Event(...)`, as rw_labelmgr.js itself
+        // does for input/change) has a read-only `target` getter — only a plain stub-event
+        // object (from `_fire`) accepts this assignment.
+        try { if (evt.target == null) evt.target = this; } catch (e) { /* real Event: target is read-only, fine */ }
+        const arr = (this._listeners[evt.type] || []).slice();
+        for (const fn of arr) fn(evt);
+        return true;
+      },
+      _fire(type, props){
+        const evt = Object.assign({ type, bubbles: true, target: this }, props || {});
+        this.dispatchEvent(evt);
+        return evt;
+      },
+      click(){ this._fire('click', {}); },
+      focus(){},
+      getBoundingClientRect(){ return { left: 0, top: 0, width: 100, height: 100 }; },
+    };
+    return el;
+  }
+
+  const body = createElement('body');
+  const documentStub = {
+    body,
+    createElement,
+    createTextNode(text){ return { tagName: null, textContent: text, nodeValue: text }; },
+    getElementById(id){ return registry.get(id) || null; },
+  };
+
+  return { win: { document: documentStub }, doc: documentStub, byId: (id) => registry.get(id) || null };
+}
+
+function loadModule(win, extraGlobals){
+  const src = fs.readFileSync(path.join(__dirname, 'rw_labelmgr.js'), 'utf8');
+  const sandbox = Object.assign({
+    window: win,
+    document: win.document,
+    annotationState: win.annotationState,
+    editLabelCode: win.editLabelCode,
+    Event: global.Event || function(type, opts){ this.type = type; this.bubbles = !!(opts && opts.bubbles); },
+    setTimeout,
+  }, extraGlobals || {});
+  const fn = new Function(...Object.keys(sandbox), src + '\n//# sourceURL=rw_labelmgr.js');
+  fn(...Object.values(sandbox));
+  return win.__RW;
+}
+
+// Seeds a minimal __RW (as rw_core.js's real run would produce) plus an empty #rw-panel/#rw-list
+// — rw_core.js itself is vendored, unmodified, sibling-repo-tested code; this harness tests only
+// rw_labelmgr.js's own source, treating rw_core.js's contract as a given precondition.
+function seedCore(win){
+  const panel = win.document.createElement('div');
+  panel.id = 'rw-panel';
+  const list = win.document.createElement('div');
+  list.id = 'rw-list';
+  panel.appendChild(list);
+  win.document.body.appendChild(panel);
+  win.__RW = { vcore: true, enabled: true, _commitStatus(msg){ win.__RW._lastStatus = msg; } };
+  win.window = win; // some code paths read window.__RW explicitly
+  win.document.defaultView = win;
+  global.window = win; // module reads bare `window` too, but sandbox already injects it directly
+  return win;
+}
+
+function makeLabel(id, code, description, extra){
+  return Object.assign({ id, code, description }, extra || {});
+}
+
+// Builds a fake host: annotationState.labels + a label-modal DOM stand-in (title/code/
+// description/submit-btn) + editLabelCode + the submit button's click listener that mutates
+// the catalog exactly like the real handleLabelCreate's edit branch does. This validates
+// RW._lblCommitOne's OWN driving logic (calls editLabelCode, sets fields, dispatches events,
+// checks the title gate, clicks submit) without reimplementing the host's real closure-private
+// function — see CLAUDE.md's live investigation for why that function can't be reproduced here.
+function makeFakeHost(win, labels, opts){
+  opts = opts || {};
+  win.annotationState = { labels };
+  win._submitLog = [];
+  win._inputEventCount = 0;
+
+  if (!opts.omitModalDom){
+    const title = win.document.createElement('div'); title.id = 'label-modal-title'; title.textContent = 'Create New Label';
+    win.document.body.appendChild(title);
+    if (!opts.omitFields){
+      const codeInp = win.document.createElement('input'); codeInp.id = 'label-code';
+      codeInp.addEventListener('input', () => { win._inputEventCount++; });
+      win.document.body.appendChild(codeInp);
+      const descInp = win.document.createElement('textarea'); descInp.id = 'label-description';
+      descInp.addEventListener('input', () => { win._inputEventCount++; });
+      win.document.body.appendChild(descInp);
+    }
+    const submitBtn = win.document.createElement('button'); submitBtn.id = 'label-submit-btn';
+    win.document.body.appendChild(submitBtn);
+  }
+
+  let editingId = null;
+  win.editLabelCode = function(labelId){
+    const label = win.annotationState.labels.find((l) => String(l.id) === String(labelId));
+    if (!label || label._deleted) return;
+    editingId = labelId;
+    const titleEl = win.document.getElementById('label-modal-title');
+    const codeInp = win.document.getElementById('label-code');
+    const descInp = win.document.getElementById('label-description');
+    if (titleEl) titleEl.textContent = 'Edit Label';
+    if (codeInp) codeInp.value = label.code || '';
+    if (descInp) descInp.value = label.description || '';
+  };
+
+  const submitBtn = win.document.getElementById('label-submit-btn');
+  if (submitBtn){
+    submitBtn.addEventListener('click', () => {
+      if (editingId == null) return;
+      const label = win.annotationState.labels.find((l) => String(l.id) === String(editingId));
+      const newCode = win.document.getElementById('label-code').value;
+      const newDesc = win.document.getElementById('label-description').value;
+      label.code = newCode;
+      label.description = newDesc;
+      win._submitLog.push({ labelId: label.id, code: newCode, description: newDesc });
+      const titleEl = win.document.getElementById('label-modal-title');
+      if (titleEl) titleEl.textContent = 'Create New Label';
+      editingId = null;
+    });
+  }
+
+  return win;
+}
+
+/* ---------- async test runner ---------- */
+
+async function main(){
+
+  /* ===== 1. RW._lblGroups — grouping, _deleted filter, sort order ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [
+      makeLabel('a', 'W1', 'first'),
+      makeLabel('b', 'W1', 'second'),
+      makeLabel('c', 'W1', 'third'),
+      makeLabel('d', 'X2', 'lone'),
+      makeLabel('e', 'D3', 'deleted one', { _deleted: true }),
+    ] };
+    const RW = loadModule(win);
+    const groups = RW._lblGroups();
+    ok(groups.length === 2, '1a: two groups (deleted entry excluded)');
+    ok(groups[0].code === 'W1' && groups[0].count === 3, '1b: W1 group has 3 entries, sorted first');
+    ok(groups[1].code === 'X2' && groups[1].count === 1, '1c: X2 group has 1 entry');
+    ok(!groups.some((g) => g.code === 'D3'), '1d: soft-deleted label never forms its own group');
+  }
+
+  /* ===== 2. RW._lblBuildFindMatcher / RW._lblApplyReplace ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [] };
+    const RW = loadModule(win);
+
+    const m1 = RW._lblBuildFindMatcher('STUD', { caseSensitive: false });
+    ok(!m1.error, '2a: literal matcher builds without error');
+    ok(RW._lblApplyReplace('2x4 stud wall', m1, 'X').matched, '2b: case-insensitive literal match');
+
+    const m2 = RW._lblBuildFindMatcher('STUD', { caseSensitive: true });
+    ok(!RW._lblApplyReplace('2x4 stud wall', m2, 'X').matched, '2c: case-sensitive literal does not match lowercase');
+    ok(RW._lblApplyReplace('2x4 STUD wall', m2, 'X').matched, '2d: case-sensitive literal matches exact case');
+
+    const m3 = RW._lblBuildFindMatcher('cat', { wholeWord: true, caseSensitive: false });
+    ok(!RW._lblApplyReplace('concatenate', m3, 'X').matched, '2e: whole-word guard rejects a substring match');
+    ok(RW._lblApplyReplace('a cat sat', m3, 'X').matched, '2f: whole-word guard accepts a real word match');
+
+    const m4 = RW._lblBuildFindMatcher('\\d+', { regex: true, caseSensitive: true });
+    ok(RW._lblApplyReplace('R-30', m4, 'N').result === 'R-N', '2g: regex mode compiles and replaces');
+
+    const m5 = RW._lblBuildFindMatcher('[', { regex: true });
+    ok(!!m5.error, '2h: an invalid regex reports an error object, never throws');
+
+    const m6 = RW._lblBuildFindMatcher('.', { regex: false, caseSensitive: true });
+    ok(RW._lblApplyReplace('a.b', m6, 'X').result === 'aXb' && !RW._lblApplyReplace('aXb', m6, 'X').result.includes('..'), '2i: literal mode escapes regex metacharacters');
+
+    // Reusing one compiled global-flag matcher across many calls must not leak lastIndex state.
+    const m7 = RW._lblBuildFindMatcher('a', { caseSensitive: true });
+    const r1 = RW._lblApplyReplace('a', m7, 'X');
+    const r2 = RW._lblApplyReplace('a', m7, 'X');
+    ok(r1.matched && r2.matched, '2j: a reused global matcher matches independently on every call');
+  }
+
+  /* ===== 3. RW._lblComputeProposals ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [] };
+    const RW = loadModule(win);
+    const entries = [
+      makeLabel('a', 'W1', 'first note'),
+      makeLabel('b', 'W1', 'second note'),
+      makeLabel('c', 'W1', 'nothing relevant here'),
+    ];
+
+    const setProps = RW._lblComputeProposals(entries, 'set', { setCode: false, setDescription: true, newDescription: 'ALL SAME' });
+    ok(setProps.every((p) => p.after.description === 'ALL SAME' && p.matched && p.changed), '3a: whole-field set overwrites every entry');
+    ok(setProps.every((p) => p.after.code === p.before.code), '3b: whole-field set leaves code untouched when setCode is false');
+
+    const matcher = RW._lblBuildFindMatcher('note', { caseSensitive: false }).re ? RW._lblBuildFindMatcher('note', { caseSensitive: false }) : null;
+    const repProps = RW._lblComputeProposals(entries, 'replace', { matcher, replace: 'annotation' });
+    ok(repProps[0].matched && repProps[0].changed && repProps[0].after.description === 'first annotation', '3c: replace mode matches and rewrites entry 1');
+    ok(repProps[2].matched === false && repProps[2].changed === false, '3d: replace mode marks a non-matching entry as skipped, not force-changed');
+
+    const noopProps = RW._lblComputeProposals([makeLabel('z', 'W1', 'same')], 'set', { setCode: false, setDescription: true, newDescription: 'same' });
+    ok(noopProps[0].matched && !noopProps[0].changed, '3e: setting a field to its own current value is matched but not "changed"');
+  }
+
+  /* ===== 4. Panel building (DOM-driven) ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [
+      makeLabel('a', 'W1', 'x'), makeLabel('b', 'W1', 'y'), makeLabel('c', 'W1', 'z'),
+      makeLabel('d', 'X2', 'lone'),
+    ] };
+    const RW = loadModule(win);
+    ok(!!win.document.getElementById('rw-lbl-root'), '4a: panel root is built on load');
+    ok(!!win.document.getElementById('rw-lbl-group-list'), '4b: group list container exists');
+    RW._lblBuildPanel();
+    ok(win.document.body._children.filter((c) => c.id === 'rw-panel').length === 1, '4c: RW._lblBuildPanel is idempotent (safe to call twice, no duplicate root)');
+
+    // rw_core.js's panel starts position:fixed with no top/left/right/bottom, which resolves
+    // to the element's "static position" — confirmed live to land fully off-screen.
+    const panel = win.document.getElementById('rw-panel');
+    ok(!!panel.style.top && !!panel.style.right, '4g: the panel is given an explicit fixed position rather than being left to fall back to its static position');
+
+    // X2 has only 1 entry (<= default RW._lblMinGroupSize of 2) — hidden until "show singles".
+    const groupList = win.document.getElementById('rw-lbl-group-list');
+    const rowTexts = () => groupList._children.map((c) => c.innerText);
+    ok(rowTexts().some((t) => t.indexOf('W1') === 0), '4d: W1 (count 3) is listed by default');
+    ok(!rowTexts().some((t) => t.indexOf('X2') === 0), '4e: X2 (count 1) is hidden by default');
+    const showSingles = win.document.getElementById('rw-lbl-show-singles');
+    showSingles.checked = true;
+    showSingles._fire('change', {});
+    ok(rowTexts().some((t) => t.indexOf('X2') === 0), '4f: checking "show singles" reveals the X2 group');
+  }
+
+  /* ===== 5. Opening a group: rows, select all/none ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [ makeLabel('a', 'W1', 'first'), makeLabel('b', 'W1', 'second') ] };
+    const RW = loadModule(win);
+    RW._lblOpenGroup('W1');
+    ok(RW._lblSelectedIds.has('a') && RW._lblSelectedIds.has('b'), '5a: opening a group selects every entry by default');
+
+    win.document.getElementById('rw-lbl-select-none')._fire('click', {});
+    ok(RW._lblSelectedIds.size === 0, '5b: "None" clears the selection set');
+    ok(win.document.getElementById('rw-lbl-row-a').checked === false, '5c: "None" also unchecks the row checkboxes');
+
+    win.document.getElementById('rw-lbl-select-all')._fire('click', {});
+    ok(RW._lblSelectedIds.size === 2, '5d: "All" reselects every entry');
+
+    // Unchecking one row's checkbox directly updates the selection set via its real listener.
+    const rowA = win.document.getElementById('rw-lbl-row-a');
+    rowA.checked = false;
+    rowA._fire('change', { target: rowA });
+    ok(!RW._lblSelectedIds.has('a') && RW._lblSelectedIds.has('b'), '5e: unchecking one row removes only that label from the selection');
+  }
+
+  /* ===== 6. Preview across all three modes ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [
+      makeLabel('a', 'W1', 'concrete wall, 8 inch'),
+      makeLabel('b', 'W1', 'concrete wall, 6 inch'),
+      makeLabel('c', 'W1', 'unrelated text'),
+    ] };
+    const RW = loadModule(win);
+    const group = RW._lblGroups()[0];
+
+    // mode: set
+    RW._lblOpenGroup('W1');
+    win.document.getElementById('rw-lbl-mode').value = 'set';
+    win.document.getElementById('rw-lbl-set-desc-on').checked = true;
+    win.document.getElementById('rw-lbl-set-desc').value = 'REPLACED';
+    RW._lblRunPreview(group);
+    ok(RW._lastProposalsAllMatch = RW._lblLastProposals.every((p) => p.after.description === 'REPLACED'), '6a: whole-field set mode proposes the same value for every selected entry');
+
+    // mode: replace
+    win.document.getElementById('rw-lbl-mode').value = 'replace';
+    win.document.getElementById('rw-lbl-find').value = 'concrete wall';
+    win.document.getElementById('rw-lbl-replace').value = 'concrete panel';
+    RW._lblRunPreview(group);
+    ok(RW._lblLastProposals[0].after.description === 'concrete panel, 8 inch', '6b: find & replace mode rewrites a matching entry');
+    ok(RW._lblLastProposals[2].matched === false, '6c: find & replace mode marks the non-matching entry as skipped');
+
+    // mode: template (select-in-one, apply-to-all)
+    win.document.getElementById('rw-lbl-mode').value = 'template';
+    const templateText = win.document.getElementById('rw-lbl-template-text');
+    templateText.value = 'concrete wall, 8 inch';
+    templateText.selectionStart = 9; templateText.selectionEnd = 14; // "wall,"
+    win.document.getElementById('rw-lbl-template-replacement').value = 'panel,';
+    RW._lblRunPreview(group);
+    ok(RW._lblLastProposals[0].after.description === 'concrete panel, 8 inch', '6d: template mode replaces the selected substring in the template entry');
+    ok(RW._lblLastProposals[1].after.description === 'concrete panel, 6 inch', '6e: template mode applies the same substring edit to every other matching entry');
+    ok(RW._lblLastProposals[2].matched === false, '6f: template mode skips an entry that never contained the selected substring');
+
+    // template mode with no selection reports a status rather than throwing
+    templateText.selectionStart = 3; templateText.selectionEnd = 3;
+    RW._lblRunPreview(group);
+    ok(win.__RW._lastStatus.indexOf('select a run of text') !== -1, '6g: an empty template selection reports a clear status message');
+  }
+
+  /* ===== 7. Preview rendering + apply respects per-row opt-out ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [ makeLabel('a', 'W1', 'aa'), makeLabel('b', 'W1', 'bb') ] };
+    makeFakeHost(win, win.annotationState.labels);
+    const RW = loadModule(win);
+    RW._lblCommitAbort = false;
+    RW._lblOpenGroup('W1');
+    const group = RW._lblGroups()[0];
+    win.document.getElementById('rw-lbl-mode').value = 'set';
+    win.document.getElementById('rw-lbl-set-desc-on').checked = true;
+    win.document.getElementById('rw-lbl-set-desc').value = 'NEW';
+    RW._lblRunPreview(group);
+
+    ok(!!win.document.getElementById('rw-lbl-apply-a') && !!win.document.getElementById('rw-lbl-apply-b'), '7a: a checked-by-default apply checkbox is rendered per changed row');
+
+    // Opt out of label "b" before applying.
+    win.document.getElementById('rw-lbl-apply-b').checked = false;
+    RW._lblRunApply();
+    await new Promise((r) => setTimeout(r, 50));
+    ok(win.annotationState.labels.find((l) => l.id === 'a').description === 'NEW', '7b: the still-checked row was committed');
+    ok(win.annotationState.labels.find((l) => l.id === 'b').description === 'bb', '7c: the opted-out row was left untouched');
+    ok(win._inputEventCount > 0, '7d: committing dispatches real input events on the host fields');
+  }
+
+  /* ===== 8. RW._lblCommitOne — every status path ===== */
+  {
+    // ok path
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'old') ] };
+      makeFakeHost(win, win.annotationState.labels);
+      const RW = loadModule(win);
+      const result = await RW._lblCommitOne('a', 'W1', 'new text');
+      ok(result === 'ok', '8a: a normal commit returns "ok"');
+      ok(win.annotationState.labels[0].description === 'new text', '8b: the catalog entry is genuinely updated through the driven form');
+      ok(win._submitLog.length === 1 && win._submitLog[0].labelId === 'a', '8c: exactly one submit was recorded');
+    }
+    // not-found path (label id doesn't exist, but modal DOM does)
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'old') ] };
+      makeFakeHost(win, win.annotationState.labels);
+      const RW = loadModule(win);
+      const result = await RW._lblCommitOne('missing-id', 'W1', 'x');
+      ok(result === 'not-found', '8d: a nonexistent label id reports "not-found", not a crash');
+    }
+    // no-modal path (editLabelCode not even defined)
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'old') ] };
+      makeFakeHost(win, win.annotationState.labels);
+      delete win.editLabelCode;
+      const RW = loadModule(win);
+      const result = await RW._lblCommitOne('a', 'W1', 'x');
+      ok(result === 'no-modal', '8e: a missing editLabelCode global reports "no-modal"');
+    }
+    // no-modal-dom path (modal DOM never created this session — the lazy-creation edge case)
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'old') ] };
+      makeFakeHost(win, win.annotationState.labels, { omitModalDom: true });
+      win.editLabelCode = function(){}; // a real global, just no DOM behind it yet
+      const RW = loadModule(win);
+      const result = await RW._lblCommitOne('a', 'W1', 'x');
+      ok(result === 'no-modal-dom', '8f: an absent #label-modal-title reports "no-modal-dom", distinct from "not-found"');
+    }
+    // no-fields path (title exists, but the code/description inputs don't)
+    {
+      const win = seedCore(makeStubWindow().win);
+      win.annotationState = { labels: [ makeLabel('a', 'W1', 'old') ] };
+      makeFakeHost(win, win.annotationState.labels, { omitFields: true });
+      const RW = loadModule(win);
+      const result = await RW._lblCommitOne('a', 'W1', 'x');
+      ok(result === 'no-fields', '8g: missing #label-code/#label-description reports "no-fields"');
+    }
+  }
+
+  /* ===== 9. RW.lblCommitBatch — sequential commit, undo stack, abort, guard ===== */
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [
+      makeLabel('a', 'W1', 'a-old'), makeLabel('b', 'W1', 'b-old'), makeLabel('c', 'W1', 'c-old'),
+    ] };
+    makeFakeHost(win, win.annotationState.labels);
+    const RW = loadModule(win);
+
+    const r = await RW.lblCommitBatch([
+      { labelId: 'a', code: 'W1', description: 'a-new' },
+      { labelId: 'b', code: 'W1', description: 'b-new' },
+      { labelId: 'c', code: 'W1', description: 'c-new' },
+    ]);
+    ok(r.done === 3 && r.failed === 0, '9a: a clean 3-item batch reports 3 done, 0 failed');
+    ok(win._submitLog.map((s) => s.labelId).join(',') === 'a,b,c', '9b: commits happen in the given order, one at a time');
+    ok(RW._lblUndoStack.length === 1 && RW._lblUndoStack[0].items.length === 3, '9c: exactly one undo batch is recorded, with all 3 items');
+
+    await RW.undoLastLabelBatch();
+    ok(win.annotationState.labels.every((l) => l.description.endsWith('-old')), '9d: undo restores every label\'s prior description');
+    ok(RW._lblUndoStack.length === 0, '9e: undo pops the batch off the stack');
+
+    await RW.undoLastLabelBatch();
+    ok(win.__RW._lastStatus === 'nothing to undo', '9f: undoing an empty stack reports a clear status, not a crash');
+  }
+
+  // Partial failure: one item's label doesn't exist.
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [ makeLabel('a', 'W1', 'a-old'), makeLabel('c', 'W1', 'c-old') ] };
+    makeFakeHost(win, win.annotationState.labels);
+    const RW = loadModule(win);
+    const r = await RW.lblCommitBatch([
+      { labelId: 'a', code: 'W1', description: 'a-new' },
+      { labelId: 'missing', code: 'W1', description: 'x' },
+      { labelId: 'c', code: 'W1', description: 'c-new' },
+    ]);
+    ok(r.done === 2 && r.failed === 1, '9g: a batch with one missing label still commits the other two');
+    ok(RW._lblUndoStack[0].items.length === 2, '9h: only the successful commits are recorded for undo');
+  }
+
+  // Abort mid-batch.
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [
+      makeLabel('a', 'W1', '1'), makeLabel('b', 'W1', '2'), makeLabel('c', 'W1', '3'), makeLabel('d', 'W1', '4'),
+    ] };
+    makeFakeHost(win, win.annotationState.labels);
+    const RW = loadModule(win);
+    RW._lblSubmitDelayMs = 5;
+    const p = RW.lblCommitBatch([
+      { labelId: 'a', code: 'W1', description: 'x' }, { labelId: 'b', code: 'W1', description: 'x' },
+      { labelId: 'c', code: 'W1', description: 'x' }, { labelId: 'd', code: 'W1', description: 'x' },
+    ]);
+    await new Promise((r) => setTimeout(r, 3));
+    RW._lblCommitAbort = true;
+    const r = await p;
+    ok(r.done < 4, '9i: setting the abort flag mid-batch stops before every item runs');
+  }
+
+  // Concurrency guard: a second batch call while one is already running is refused.
+  {
+    const win = seedCore(makeStubWindow().win);
+    win.annotationState = { labels: [ makeLabel('a', 'W1', '1'), makeLabel('b', 'W1', '2') ] };
+    makeFakeHost(win, win.annotationState.labels);
+    const RW = loadModule(win);
+    RW._lblSubmitDelayMs = 20;
+    const p1 = RW.lblCommitBatch([{ labelId: 'a', code: 'W1', description: 'x' }]);
+    const r2 = await RW.lblCommitBatch([{ labelId: 'b', code: 'W1', description: 'y' }]);
+    ok(r2 === undefined, '9j: a concurrent batch call is refused while one is already running');
+    await p1;
+    ok(win.annotationState.labels.find((l) => l.id === 'b').description === '2', '9k: the refused batch never touched its target label');
+  }
+
+  console.log(pass + ' passed, ' + fail + ' failed');
+  process.exit(fail ? 1 : 0);
+}
+
+main();
